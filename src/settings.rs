@@ -19,6 +19,22 @@ pub const RESOLUTIONS: [(&str, &str); 5] =
     [("720p", "720p"), ("1080p", "1080p"), ("1440p", "1440p"), ("4K", "4k"), ("Native", "native")];
 pub const FPS: [u32; 5] = [24, 25, 30, 50, 60];
 
+/// An app left out of display recordings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HiddenApp {
+    /// Empty for an app without one; then `name` picks it.
+    pub bundle_id: String,
+    pub name: String,
+}
+
+/// A window left out of display recordings, and how the app names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HiddenWindow {
+    pub id: u32,
+    pub label: String,
+}
+
 /// A stream destination: a service id from `live::SERVICES` or an rtmp(s)://
 /// or WHIP http(s):// URL. Its key lives in the Keychain, never here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +159,12 @@ pub struct Settings {
     /// window IDs change between launches.
     #[serde(skip)]
     pub window: Option<u32>,
+    /// Apps left out of display recordings while they stay on screen.
+    /// Changes apply live, also while recording.
+    pub hidden_apps: Vec<HiddenApp>,
+    /// Windows left out the same way; not persisted (see `window`).
+    #[serde(skip)]
+    pub hidden_windows: Vec<HiddenWindow>,
 }
 
 impl Default for Settings {
@@ -191,6 +213,8 @@ impl Default for Settings {
             stream_cbr: true,
             stream_audio_kbps: 192,
             window: None,
+            hidden_apps: vec![],
+            hidden_windows: vec![],
         }
     }
 }
@@ -314,9 +338,17 @@ impl Settings {
         ]
     }
 
+    /// What a display capture leaves out (`--hide-app`, `--hide-window`).
+    pub fn hide(&self) -> crate::screen::Hide {
+        crate::screen::Hide {
+            apps: self.hidden_apps.iter().map(|a| if a.bundle_id.is_empty() { a.name.clone() } else { a.bundle_id.clone() }).collect(),
+            windows: self.hidden_windows.iter().map(|w| w.id).collect(),
+        }
+    }
+
     /// The settings that need a new capture session when they change. The
-    /// overlay's look and position, the camera adjustments and the audio
-    /// levels are applied live instead.
+    /// overlay's look and position, the camera adjustments, the audio
+    /// levels and the hidden apps and windows are applied live instead.
     pub fn capture_key(&self) -> Settings {
         let d = Settings::default();
         Settings {
@@ -346,6 +378,8 @@ impl Settings {
             keyframe_secs: d.keyframe_secs,
             stream_cbr: d.stream_cbr,
             stream_audio_kbps: d.stream_audio_kbps,
+            hidden_apps: d.hidden_apps.clone(),
+            hidden_windows: d.hidden_windows.clone(),
             ..self.clone()
         }
     }
@@ -401,6 +435,14 @@ impl Settings {
         a.extend(["--display".into(), self.display.to_string()]);
         if let Some(w) = self.window {
             a.extend(["--window".into(), w.to_string()]);
+        } else {
+            let hide = self.hide();
+            for app in hide.apps {
+                a.extend(["--hide-app".into(), app]);
+            }
+            for id in hide.windows {
+                a.extend(["--hide-window".into(), id.to_string()]);
+            }
         }
         if let Some(c) = self.codec {
             a.extend(["--codec".into(), value(c)]);
@@ -496,6 +538,37 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--webcam", "default"]));
         assert!(args.windows(2).any(|w| w == ["--codec", "prores"]));
         assert!(args.windows(2).any(|w| w == ["--window", "42"]));
+    }
+
+    #[test]
+    fn hidden_apps_and_windows_reach_the_cli_and_apply_live() {
+        let s = Settings {
+            hidden_apps: vec![
+                HiddenApp { bundle_id: "com.apple.Notes".into(), name: "Notes".into() },
+                HiddenApp { bundle_id: String::new(), name: "Teleprompter".into() },
+            ],
+            hidden_windows: vec![HiddenWindow { id: 77, label: "Chrome — Script".into() }],
+            ..Default::default()
+        };
+        let args = s.record_args(None);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::parse_record_args(&refs).expect("hide flags parse");
+        assert!(args.windows(2).any(|w| w == ["--hide-app", "com.apple.Notes"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--hide-app", "Teleprompter"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--hide-window", "77"]), "{args:?}");
+        assert_eq!(s.hide(), crate::screen::Hide { apps: vec!["com.apple.Notes".into(), "Teleprompter".into()], windows: vec![77] });
+        // Changing them doesn't restart the capture: they're applied live.
+        assert_eq!(s.capture_key(), Settings::default().capture_key());
+        // Recording one window: nothing to hide, and --window takes no hide flags.
+        let one = Settings { window: Some(5), ..s.clone() };
+        let args = one.record_args(None);
+        assert!(!args.iter().any(|a| a.starts_with("--hide")), "{args:?}");
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::parse_record_args(&refs).unwrap();
+        // Apps are kept across launches; window IDs are not.
+        let back = Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.hidden_apps, s.hidden_apps);
+        assert!(back.hidden_windows.is_empty());
     }
 
     #[test]
