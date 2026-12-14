@@ -366,6 +366,30 @@ Zebras run on the preview worker, on its own copy of a 2780x1564 preview frame, 
 --nocapture`): 1.00 ms wall and 0.61 ms CPU per frame for the full-frame camera, 2.53 ms wall
 and 1.13 ms CPU for a rounded overlay. The thirds grid is four lines drawn by the UI.
 
+## Hide from recording (2026-12-14)
+
+Measured on the M4 Pro MacBook Pro with a test app (`scripts/hidetest.swift`) that shows a
+magenta and a cyan window. `scripts/hidecheck.py` counts their pixels in the recorded frames.
+
+In the app, while recording, hiding the app reached the file after 200 and 233 ms in two runs.
+Switching to hiding only one window took 133 and 167 ms. `scripts/selftest.sh` runs this as
+`app-hide` and samples the frames every 100 ms.
+
+A hidden app that opens 2.5 s into a recording showed in 3 of 180 frames at 30 fps, about
+0.1 s. Rec checks for it every 250 ms while it isn't running, and every second otherwise.
+
+CPU time of a 10 s 1080p30 display recording with no mic or system audio (`/usr/bin/time`,
+user + system, three runs each):
+
+| Hidden | CPU per 10 s | Extra |
+|---|---|---|
+| Nothing | 0.56, 0.67, 0.69 s | |
+| An app that is running (a check every second) | 0.65, 0.76, 0.72 s | about 0.7% of one core |
+| An app that isn't running (a check every 250 ms) | 0.84, 0.86, 0.93 s | about 2.4% of one core |
+
+So each check of the windows on screen costs about 6 to 7 ms of CPU. With nothing hidden,
+Rec doesn't check at all.
+
 ## Reproduce
 
 Quality: `scripts/quality.sh` (needs a 5K 2x display and `mediamtx` for

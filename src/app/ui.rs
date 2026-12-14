@@ -694,6 +694,11 @@ fn sources(ui: &mut Ui, st: &mut State) {
                 st.refresh_devices = true;
             }
         });
+        // Only a display capture can leave things out.
+        if s.window.is_none() {
+            w::divider(ui);
+            hide_controls(ui, st, &mut s);
+        }
     });
 
     w::header(ui, Icon::Camera, "Camera");
@@ -746,10 +751,95 @@ fn sources(ui: &mut Ui, st: &mut State) {
 
     if s != st.settings {
         st.settings = s;
-        // Camera adjustments follow the sliders at once.
+        // Camera adjustments and hidden windows follow at once.
         st.apply_camera();
+        st.apply_hide();
         let _ = st.settings.save();
     }
+}
+
+/// Apps and windows left out of the recording while they stay on screen,
+/// such as a script to read from. Changes apply live, also while recording,
+/// to the preview, the file and streams.
+fn hide_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
+    use crate::settings::HiddenWindow;
+    let p = theme::pal(ui);
+    w::subhead(ui, "Hide from recording", None);
+    // Every row is drawn, then the one whose Show was clicked goes.
+    let mut show_app = None;
+    for (i, a) in s.hidden_apps.iter().enumerate() {
+        if hidden_row(ui, &a.name, "App", "Every window of this app, and its sound") {
+            show_app = Some(i);
+        }
+    }
+    let mut show_window = None;
+    for (i, h) in s.hidden_windows.iter().enumerate() {
+        if hidden_row(ui, &h.label, "Window", "This window only; its app's sound stays in") {
+            show_window = Some(i);
+        }
+    }
+    if let Some(i) = show_app {
+        s.hidden_apps.remove(i);
+    }
+    if let Some(i) = show_window {
+        s.hidden_windows.remove(i);
+    }
+    let apps: Vec<_> = st.hideable_apps.iter().filter(|a| !s.hidden_apps.contains(a)).cloned().collect();
+    let windows: Vec<_> =
+        st.hideable_windows.iter().filter(|(id, _)| !s.hidden_windows.iter().any(|h| h.id == *id)).cloned().collect();
+    let full = ui.available_width();
+    let opened = ui
+        .allocate_ui_with_layout(vec2(full, 24.0), Layout::top_down(Align::Min), |ui| {
+            egui::ComboBox::from_id_salt("hide")
+                .width(full)
+                .truncate()
+                .icon(w::popup_chevrons)
+                .selected_text(RichText::new("Hide an app or window…").color(p.secondary))
+                .show_ui(ui, |ui| {
+                    let group = |ui: &mut Ui, title: &str| {
+                        ui.label(RichText::new(title).font(theme::semibold(SECONDARY)).color(p.secondary));
+                    };
+                    group(ui, "Apps");
+                    for a in &apps {
+                        if ui.selectable_label(false, &a.name).clicked() {
+                            s.hidden_apps.push(a.clone());
+                        }
+                    }
+                    ui.separator();
+                    group(ui, "Windows");
+                    for (id, label) in &windows {
+                        if ui.selectable_label(false, label).clicked() {
+                            s.hidden_windows.push(HiddenWindow { id: *id, label: label.clone() });
+                        }
+                    }
+                })
+                .response
+                .clicked()
+        })
+        .inner;
+    // Opening the menu lists apps and windows opened since the last look.
+    if opened {
+        st.refresh_devices = true;
+    }
+    if s.hidden_apps.is_empty() && s.hidden_windows.is_empty() {
+        w::hint(ui, "Read a script or notes while you record: what you hide stays on your screen but not in the recording.");
+    }
+}
+
+/// A hidden app or window: its name, what it is, and Show to record it
+/// again. True when Show was clicked.
+fn hidden_row(ui: &mut Ui, label: &str, kind: &str, tip: &str) -> bool {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, w::ROW_H), Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_size(vec2(width, w::ROW_H));
+        let show = ui.button("Show").on_hover_text("Record it again").clicked();
+        w::tag(ui, kind, false, tip);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(label).truncate()).on_hover_text(label);
+        });
+        show
+    })
+    .inner
 }
 
 /// 720p or 1080p from the camera (a new capture session: not while

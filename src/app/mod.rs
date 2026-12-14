@@ -160,6 +160,10 @@ pub struct State {
     pub meters: [Meter; 2],
     pub displays: Vec<String>,
     pub windows: Vec<(u32, String)>,
+    /// Other apps' titled windows and the apps with windows on screen, to
+    /// pick from for "Hide from recording" (Rec's own are never recorded).
+    pub hideable_windows: Vec<(u32, String)>,
+    pub hideable_apps: Vec<crate::settings::HiddenApp>,
     pub cameras: Vec<Device>,
     pub mics: Vec<Device>,
     pub hotkey_ok: bool,
@@ -179,6 +183,8 @@ pub struct State {
     volumes_applied: Option<[crate::mixer::Volume; 2]>,
     /// Camera adjustments last sent to the running session.
     adjust_applied: Option<crate::look::Adjust>,
+    /// Hidden apps and windows last sent to the running session.
+    hide_applied: Option<crate::screen::Hide>,
     /// The running session's camera: (unique ID, name).
     pub camera_in_use: Option<(String, String)>,
     /// The system's default camera's name (for "Default camera").
@@ -284,6 +290,21 @@ impl State {
         }
     }
 
+    /// Send the hidden apps and windows to the running session if they
+    /// changed: the preview, the file and the stream leave them out within
+    /// a frame or two, without a restart.
+    pub fn apply_hide(&mut self) {
+        let Some(sess) = self.recording.as_ref().or(self.preview.as_ref()) else {
+            self.hide_applied = None;
+            return;
+        };
+        let h = self.settings.hide();
+        if self.hide_applied.as_ref() != Some(&h) {
+            sess.set_hide(&h);
+            self.hide_applied = Some(h);
+        }
+    }
+
     /// Keep the running camera in step with its saved picture settings:
     /// the software adjustments go to the session (live in the preview,
     /// the file and the stream), and its hardware controls are opened (and
@@ -355,14 +376,20 @@ fn load_devices(st: &mut State) {
                 .collect()
         })
         .unwrap_or_default();
-    st.windows = crate::screen::windows()
-        .map(|ws| {
-            ws.into_iter()
-                .filter(|w| !w.title.is_empty())
-                .map(|w| (w.id, format!("{} — {}", w.app, w.title)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let windows = crate::screen::windows().unwrap_or_default();
+    let label = |w: &crate::screen::WindowInfo| format!("{} — {}", w.app, w.title);
+    st.windows = windows.iter().filter(|w| !w.title.is_empty()).map(|w| (w.id, label(w))).collect();
+    let me = std::process::id() as i32;
+    let others = || windows.iter().filter(|w| w.pid != me);
+    st.hideable_windows = others().filter(|w| !w.title.is_empty()).map(|w| (w.id, label(w))).collect();
+    st.hideable_apps.clear();
+    for w in others().filter(|w| !w.app.is_empty()) {
+        let app = crate::settings::HiddenApp { bundle_id: w.bundle_id.clone(), name: w.app.clone() };
+        if !st.hideable_apps.contains(&app) {
+            st.hideable_apps.push(app);
+        }
+    }
+    st.hideable_apps.sort_by_key(|a| a.name.to_lowercase());
     st.cameras = crate::camera::cameras().into_iter().map(|d| Device { id: d.id, name: d.name }).collect();
     st.default_camera = crate::camera::Camera::find(None).ok().map(|d| d.name);
     st.mics = crate::camera::microphones().into_iter().map(|d| Device { id: d.id, name: d.name }).collect();
@@ -399,6 +426,8 @@ impl App {
             meters: Default::default(),
             displays: vec![],
             windows: vec![],
+            hideable_windows: vec![],
+            hideable_apps: vec![],
             cameras: vec![],
             mics: vec![],
             hotkey_ok: true,
@@ -412,6 +441,7 @@ impl App {
             pip_applied: None,
             volumes_applied: None,
             adjust_applied: None,
+            hide_applied: None,
             camera_in_use: None,
             default_camera: None,
             uvc: crate::uvc::Hardware::new(wake),
@@ -766,6 +796,7 @@ impl App {
                     self.st.pip_applied = Some(self.st.settings.pip_spec());
                     self.st.volumes_applied = Some(self.st.settings.volumes());
                     self.st.adjust_applied = None;
+                    self.st.hide_applied = Some(self.st.settings.hide());
                     self.st.preview = Some(s);
                     self.st.permissions_missing = false;
                 }
@@ -819,6 +850,7 @@ impl App {
                 self.st.pip_applied = Some(self.st.settings.pip_spec());
                 self.st.volumes_applied = Some(self.st.settings.volumes());
                 self.st.adjust_applied = None;
+                self.st.hide_applied = Some(self.st.settings.hide());
                 self.st.recording = Some(sess);
                 record::PAUSE_REQ.store(false, Ordering::SeqCst);
                 record::RESUME_REQ.store(false, Ordering::SeqCst);
@@ -999,6 +1031,7 @@ impl App {
         self.sync_preview();
         self.st.apply_pip();
         self.st.apply_volumes();
+        self.st.apply_hide();
         self.st.apply_camera();
         let clock = self.st.clock();
         let view = menubar::View {
@@ -1297,6 +1330,48 @@ impl SelfTest {
                     let mtm = objc2::MainThreadMarker::new().unwrap();
                     objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
                     self.step = 2;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=hide: while recording, hide the app REC_HIDE_APP
+        // (a bundle ID), show it again and hide only its window titled
+        // REC_HIDE_WINDOW, as the sidebar does. Each change prints the
+        // recording's time, for scripts/hidecheck.py.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("hide") {
+            use crate::settings::{HiddenApp, HiddenWindow};
+            let at = |app: &App| app.st.recording.as_ref().map_or(0.0, |r| r.recorded_secs());
+            match self.step {
+                0 if t > 2.0 => {
+                    push(Cmd::ToggleRecording);
+                    self.step = 1;
+                }
+                1 if t > 4.5 => {
+                    let bundle_id = std::env::var("REC_HIDE_APP").unwrap_or_default();
+                    app.st.settings.hidden_apps.push(HiddenApp { bundle_id, name: String::new() });
+                    println!("selftest: hide app at {:.3}", at(app));
+                    self.step = 2;
+                }
+                2 if t > 7.0 => {
+                    let title = std::env::var("REC_HIDE_WINDOW").unwrap_or_default();
+                    load_devices(&mut app.st);
+                    let found = app.st.hideable_windows.iter().find(|(_, l)| l.ends_with(&format!(" — {title}"))).cloned();
+                    app.st.settings.hidden_apps.clear();
+                    if let Some((id, label)) = found.clone() {
+                        app.st.settings.hidden_windows.push(HiddenWindow { id, label });
+                    }
+                    println!("selftest: show app, hide window found={} at {:.3}", found.is_some(), at(app));
+                    self.step = 3;
+                }
+                3 if t > 9.5 => {
+                    push(Cmd::ToggleRecording);
+                    self.step = 4;
+                }
+                4 if !app.st.finishing && app.st.recording.is_none() => {
+                    println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
                 }
                 _ => {}
             }

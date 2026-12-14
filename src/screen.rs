@@ -1,6 +1,6 @@
 //! ScreenCaptureKit: display video, system audio, and microphone.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -67,6 +67,10 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
 pub struct WindowInfo {
     pub id: u32,
     pub app: String,
+    /// The owning app's bundle ID (empty for a bare process).
+    pub bundle_id: String,
+    /// The owning app's process ID.
+    pub pid: i32,
     pub title: String,
     /// Size in points.
     pub size: (f64, f64),
@@ -82,13 +86,16 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
             if !w.isOnScreen() || w.windowLayer() != 0 {
                 continue;
             }
-            let app = w.owningApplication().map(|a| a.applicationName().to_string()).unwrap_or_default();
+            let owner = w.owningApplication();
+            let app = owner.as_ref().map(|a| a.applicationName().to_string()).unwrap_or_default();
+            let bundle_id = owner.as_ref().map(|a| a.bundleIdentifier().to_string()).unwrap_or_default();
+            let pid = owner.as_ref().map(|a| a.processID()).unwrap_or(0);
             let title = w.title().map(|t| t.to_string()).unwrap_or_default();
             let f = w.frame();
             if (app.is_empty() && title.is_empty()) || f.size.width < 40.0 || f.size.height < 40.0 {
                 continue;
             }
-            out.push(WindowInfo { id: w.windowID(), app, title, size: (f.size.width, f.size.height), window: w });
+            out.push(WindowInfo { id: w.windowID(), app, bundle_id, pid, title, size: (f.size.width, f.size.height), window: w });
         }
     }
     Ok(out)
@@ -130,8 +137,185 @@ impl Target {
     }
 }
 
+/// Apps and windows left out of a display capture. They stay on screen, so
+/// a script or notes can be read while recording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hide {
+    /// Bundle IDs or app names (either matches, ignoring case).
+    pub apps: Vec<String>,
+    /// Window IDs (`rec-rs devices`).
+    pub windows: Vec<u32>,
+}
+
+impl Hide {
+    pub fn is_empty(&self) -> bool {
+        self.apps.is_empty() && self.windows.is_empty()
+    }
+}
+
+/// A running app as the filter plan sees it.
+struct AppRef {
+    pid: i32,
+    bundle_id: String,
+    name: String,
+}
+
+/// A window and the process ID of its app.
+struct WinRef {
+    id: u32,
+    pid: i32,
+}
+
+/// What a display filter leaves out: apps, by process ID, and the windows
+/// of those apps that stay in the picture all the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Plan {
+    exclude: Vec<i32>,
+    keep: Vec<u32>,
+    /// A hidden app isn't running: it would show from its first window until
+    /// the filter names it, so `Hider` looks more often.
+    absent: bool,
+}
+
+/// Rec's own windows (`me`; the preview would be recorded as a hall of
+/// mirrors) and the hidden apps are left out whole. ScreenCaptureKit can't
+/// leave out a window of an app that is otherwise captured, so a hidden
+/// window's app is left out and its other windows are kept. A window that
+/// app opens later is hidden until `Hider` next looks, which errs towards
+/// hiding.
+fn plan(apps: &[AppRef], windows: &[WinRef], me: i32, hide: &Hide) -> Plan {
+    let named = |a: &AppRef| {
+        hide.apps.iter().any(|s| !s.is_empty() && (s.eq_ignore_ascii_case(&a.bundle_id) || s.eq_ignore_ascii_case(&a.name)))
+    };
+    let whole: Vec<i32> = apps.iter().filter(|a| a.pid == me || named(a)).map(|a| a.pid).collect();
+    let absent = hide.apps.iter().any(|s| {
+        !s.is_empty() && !apps.iter().any(|a| s.eq_ignore_ascii_case(&a.bundle_id) || s.eq_ignore_ascii_case(&a.name))
+    });
+    let mut partial: Vec<i32> =
+        windows.iter().filter(|w| hide.windows.contains(&w.id) && !whole.contains(&w.pid)).map(|w| w.pid).collect();
+    partial.sort_unstable();
+    partial.dedup();
+    let mut keep: Vec<u32> =
+        windows.iter().filter(|w| partial.contains(&w.pid) && !hide.windows.contains(&w.id)).map(|w| w.id).collect();
+    keep.sort_unstable();
+    let mut exclude = [whole, partial].concat();
+    exclude.sort_unstable();
+    exclude.dedup();
+    Plan { exclude, keep, absent }
+}
+
+/// A filter for `display` that leaves out Rec's own windows and `hide`,
+/// and the plan it follows (to tell whether a later one differs).
+fn display_filter(display: &SCDisplay, hide: &Hide) -> Result<(Retained<SCContentFilter>, Plan)> {
+    let content = shareable_content()?;
+    unsafe {
+        let apps: Vec<Retained<SCRunningApplication>> = content.applications().iter().collect();
+        let windows: Vec<Retained<SCWindow>> = content.windows().iter().collect();
+        let app_refs: Vec<AppRef> = apps
+            .iter()
+            .map(|a| AppRef { pid: a.processID(), bundle_id: a.bundleIdentifier().to_string(), name: a.applicationName().to_string() })
+            .collect();
+        let win_refs: Vec<WinRef> =
+            windows.iter().filter_map(|w| Some(WinRef { id: w.windowID(), pid: w.owningApplication()?.processID() })).collect();
+        let plan = plan(&app_refs, &win_refs, std::process::id() as i32, hide);
+        let excluded: Vec<Retained<SCRunningApplication>> =
+            apps.into_iter().filter(|a| plan.exclude.contains(&a.processID())).collect();
+        let kept: Vec<Retained<SCWindow>> = windows.into_iter().filter(|w| plan.keep.contains(&w.windowID())).collect();
+        if std::env::var_os("REC_DEBUG").is_some() {
+            eprintln!("rec: debug: capture filter leaves out {} app(s), keeps {} of their windows", excluded.len(), kept.len());
+        }
+        let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &NSArray::from_retained_slice(&excluded),
+            &NSArray::from_retained_slice(&kept),
+        );
+        Ok((filter, plan))
+    }
+}
+
+/// How often `Hider` looks again while a hidden app isn't running (it shows
+/// until the filter names it), and otherwise: then it only finds windows a
+/// hidden window's app opened, which stay hidden until it does, or a hidden
+/// app that quit and started again. Each check costs about 7 ms of CPU
+/// (PERFORMANCE.md).
+const HIDE_REFRESH_ABSENT: Duration = Duration::from_millis(250);
+const HIDE_REFRESH: Duration = Duration::from_secs(1);
+
+/// Keeps a display capture's hidden apps and windows current: a change from
+/// `ScreenCapture::set_hide` applies at once, and while anything is hidden
+/// the windows are looked at again (`HIDE_REFRESH`). The filter is only
+/// replaced when its plan changes.
+struct Hider {
+    display: SendBox<Retained<SCDisplay>>,
+    stream: SendBox<Retained<SCStream>>,
+    state: Mutex<HiderState>,
+    wake: Condvar,
+}
+
+struct HiderState {
+    hide: Hide,
+    changed: bool,
+    stop: bool,
+}
+
+impl Hider {
+    fn run(&self, mut applied: Plan) {
+        let mut absent = applied.absent;
+        loop {
+            let hide = {
+                let mut s = self.state.lock().unwrap();
+                if !s.changed && !s.stop {
+                    let wait = if absent { HIDE_REFRESH_ABSENT } else { HIDE_REFRESH };
+                    s = self.wake.wait_timeout(s, wait).unwrap().0;
+                }
+                if s.stop {
+                    return;
+                }
+                if !s.changed && s.hide.is_empty() {
+                    continue;
+                }
+                s.changed = false;
+                s.hide.clone()
+            };
+            let next = objc2::rc::autoreleasepool(|_| display_filter(&self.display.0, &hide));
+            let (filter, plan) = match next {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("rec: warning: could not update hidden windows: {e:#}");
+                    continue;
+                }
+            };
+            absent = plan.absent;
+            if plan == applied {
+                continue;
+            }
+            match wait_err(|b| unsafe { self.stream.0.updateContentFilter_completionHandler(&filter, Some(b)) }) {
+                Ok(()) => applied = plan,
+                Err(e) => eprintln!("rec: warning: could not update hidden windows: {e:#}"),
+            }
+        }
+    }
+
+    fn set(&self, hide: Hide) {
+        let mut s = self.state.lock().unwrap();
+        if s.hide != hide {
+            s.hide = hide;
+            s.changed = true;
+            self.wake.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        self.state.lock().unwrap().stop = true;
+        self.wake.notify_one();
+    }
+}
+
 pub struct ScreenConfig {
     pub target: Target,
+    /// Left out of a display capture; ignored for a window.
+    pub hide: Hide,
     pub width: usize,
     pub height: usize,
     pub fps: u32,
@@ -217,6 +401,8 @@ pub struct ScreenCapture {
     stream: Retained<SCStream>,
     _output: Retained<ScreenOutput>,
     _queues: Vec<dispatch2::DispatchRetained<DispatchQueue>>,
+    /// Display captures only.
+    hider: Option<(Arc<Hider>, std::thread::JoinHandle<()>)>,
 }
 
 unsafe impl Send for ScreenCapture {}
@@ -225,28 +411,20 @@ impl ScreenCapture {
     pub fn start(cfg: &ScreenConfig, shared: Arc<Shared>) -> Result<Self> {
         unsafe {
             let conf = SCStreamConfiguration::new();
+            let mut display_plan = None;
             let filter = match &cfg.target {
                 Target::Display(d, region) => {
                     if let Some(r) = region {
                         conf.setSourceRect(*r);
                     }
-                    // Exclude rec's own windows (the GUI preview), which
-                    // would otherwise be recorded as a hall of mirrors.
-                    let me = std::process::id() as i32;
-                    let own = shareable_content()
-                        .ok()
-                        .and_then(|c| c.applications().iter().find(|a| a.processID() == me));
-                    if std::env::var_os("REC_DEBUG").is_some() {
-                        eprintln!("rec: debug: excluding own app from capture: {}", own.is_some());
-                    }
-                    match own {
-                        Some(app) => SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
-                            SCContentFilter::alloc(),
-                            &d.display,
-                            &NSArray::from_retained_slice(&[app]),
-                            &NSArray::new(),
-                        ),
-                        None => SCContentFilter::initWithDisplay_excludingWindows(
+                    match display_filter(&d.display, &cfg.hide) {
+                        Ok((filter, plan)) => {
+                            display_plan = Some((d.display.clone(), plan));
+                            filter
+                        }
+                        // Hidden windows must never show, not even at the start.
+                        Err(e) if !cfg.hide.is_empty() => return Err(e.context("listing the windows to hide")),
+                        Err(_) => SCContentFilter::initWithDisplay_excludingWindows(
                             SCContentFilter::alloc(),
                             &d.display,
                             &NSArray::new(),
@@ -306,12 +484,46 @@ impl ScreenCapture {
             }
             wait_err(|b| stream.startCaptureWithCompletionHandler(Some(b)))
                 .context("starting screen capture")?;
-            Ok(ScreenCapture { stream, _output: output, _queues: vec![vq, aq, mq] })
+            let hider = display_plan.map(|(display, plan)| {
+                let h = Arc::new(Hider {
+                    display: SendBox(display),
+                    stream: SendBox(stream.clone()),
+                    state: Mutex::new(HiderState { hide: cfg.hide.clone(), changed: false, stop: false }),
+                    wake: Condvar::new(),
+                });
+                let run = h.clone();
+                let thread = std::thread::Builder::new()
+                    .name("rec.screen.hide".into())
+                    .spawn(move || run.run(plan))
+                    .expect("spawn the hidden-windows thread");
+                (h, thread)
+            });
+            Ok(ScreenCapture { stream, _output: output, _queues: vec![vq, aq, mq], hider })
         }
     }
 
-    pub fn stop(&self) -> Result<()> {
+    /// Change the hidden apps and windows of a running display capture
+    /// (nothing for a window capture). It applies within a frame or two.
+    pub fn set_hide(&self, hide: Hide) {
+        if let Some((h, _)) = &self.hider {
+            h.set(hide);
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if let Some((h, thread)) = self.hider.take() {
+            h.stop();
+            let _ = thread.join();
+        }
         unsafe { wait_err(|b| self.stream.stopCaptureWithCompletionHandler(Some(b))) }
+    }
+}
+
+impl Drop for ScreenCapture {
+    fn drop(&mut self) {
+        if let Some((h, _)) = &self.hider {
+            h.stop();
+        }
     }
 }
 
@@ -329,5 +541,60 @@ fn wait_err(f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => bail!("{e}"),
         Err(_) => bail!("timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(pid: i32, bundle_id: &str, name: &str) -> AppRef {
+        AppRef { pid, bundle_id: bundle_id.into(), name: name.into() }
+    }
+
+    fn apps() -> Vec<AppRef> {
+        vec![app(1, "com.heyfabrika.rec", "Rec"), app(2, "com.apple.Notes", "Notes"), app(3, "com.google.Chrome", "Google Chrome")]
+    }
+
+    fn windows() -> Vec<WinRef> {
+        // Rec 10; Notes 20, 21; Chrome 30, 31, 32.
+        [(10, 1), (20, 2), (21, 2), (30, 3), (31, 3), (32, 3)].into_iter().map(|(id, pid)| WinRef { id, pid }).collect()
+    }
+
+    #[test]
+    fn rec_itself_is_always_left_out() {
+        assert_eq!(plan(&apps(), &windows(), 1, &Hide::default()), Plan { exclude: vec![1], keep: vec![], absent: false });
+    }
+
+    #[test]
+    fn apps_hide_by_bundle_id_or_name_ignoring_case() {
+        for sel in ["com.apple.notes", "Notes", "NOTES"] {
+            let hide = Hide { apps: vec![sel.into()], windows: vec![] };
+            assert_eq!(plan(&apps(), &windows(), 1, &hide), Plan { exclude: vec![1, 2], keep: vec![], absent: false }, "{sel}");
+        }
+        let hide = Hide { apps: vec!["Note".into(), String::new()], windows: vec![] };
+        let p = plan(&apps(), &windows(), 1, &hide);
+        assert_eq!(p.exclude, vec![1], "no partial names, and a blank matches nothing");
+        assert!(p.absent, "\"Note\" isn't running");
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_apps_other_windows() {
+        let hide = Hide { apps: vec![], windows: vec![31] };
+        assert_eq!(plan(&apps(), &windows(), 1, &hide), Plan { exclude: vec![1, 3], keep: vec![30, 32], absent: false });
+        let both = Hide { apps: vec![], windows: vec![31, 32] };
+        assert_eq!(plan(&apps(), &windows(), 1, &both), Plan { exclude: vec![1, 3], keep: vec![30], absent: false });
+    }
+
+    #[test]
+    fn a_window_of_a_hidden_app_needs_nothing_more() {
+        let hide = Hide { apps: vec!["Notes".into()], windows: vec![20] };
+        assert_eq!(plan(&apps(), &windows(), 1, &hide), Plan { exclude: vec![1, 2], keep: vec![], absent: false });
+    }
+
+    #[test]
+    fn closed_windows_and_quit_apps_change_nothing_but_are_watched_for() {
+        let hide = Hide { apps: vec!["com.example.gone".into()], windows: vec![99] };
+        assert_eq!(plan(&apps(), &windows(), 1, &hide), Plan { exclude: vec![1], keep: vec![], absent: true });
     }
 }

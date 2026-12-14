@@ -222,6 +222,32 @@ if [ "${1:-}" != "--no-screen" ] && has "screen recording"; then
   else
     echo "FAIL  app-dock-quit  (see $OUT/term.log)"; fail=$((fail+1))
   fi
+  # Hide from recording, changed live mid-recording: an app, then only one of
+  # its windows. The fixture's windows must be on display 1.
+  if command -v swiftc >/dev/null && command -v ffmpeg >/dev/null; then
+    H="$OUT/hide"; mkdir -p "$H/HideTest.app/Contents/MacOS"
+    echo '{"mic_enabled": false, "system_audio": false, "scene": "screen", "resolution": "720p", "fps": 30}' >"$H/settings.json"
+    plutil -create xml1 "$H/HideTest.app/Contents/Info.plist"
+    for kv in CFBundleIdentifier=dev.rec.hidetest CFBundleName=HideTest CFBundleExecutable=HideTest CFBundlePackageType=APPL; do
+      plutil -insert "${kv%%=*}" -string "${kv#*=}" "$H/HideTest.app/Contents/Info.plist"
+    done
+    swiftc -O scripts/hidetest.swift -o "$H/HideTest.app/Contents/MacOS/HideTest" 2>"$H/swiftc.log"
+    "$H/HideTest.app/Contents/MacOS/HideTest" & fixture=$!
+    sleep 2
+    if REC_GUI_SELFTEST=hide REC_HIDE_APP=dev.rec.hidetest REC_HIDE_WINDOW="Hide Test Script" REC_GUI_BACKGROUND=1 \
+         REC_OUTPUT_DIR="$H" REC_SETTINGS="$H/settings.json" "$REC" gui >"$H/app.log" 2>&1 \
+       && f=$(sed -n 's/.*selftest: saved=Some("\(.*\)") error=None.*/\1/p' "$H/app.log") && [ -n "$f" ] \
+       && hide=$(sed -n 's/.*selftest: hide app at \(.*\)/\1/p' "$H/app.log") \
+       && swap=$(sed -n 's/.*hide window found=true at \(.*\)/\1/p' "$H/app.log") && [ -n "$swap" ] \
+       && scripts/hidecheck.py "$f" "$hide" "$swap" >"$H/check" 2>&1; then
+      echo "PASS  app-hide  (live: app hidden, then only one window; $(grep -c ' ms$' "$H/check") changes reached the file)"; pass=$((pass+1))
+    else
+      echo "FAIL  app-hide  (see $H/app.log, $H/check)"; fail=$((fail+1))
+    fi
+    kill "$fixture" 2>/dev/null; wait "$fixture" 2>/dev/null || true
+  else
+    echo "SKIP  app-hide  (needs swiftc and ffmpeg)"; skip=$((skip+1))
+  fi
 fi
 if [ "${1:-}" != "--no-screen" ] && ! { has camera && has microphone; }; then
   echo "SKIP  screen and app cases  (they record the mic and webcam; grant both first)"; skip=$((skip+1))

@@ -57,6 +57,11 @@ is live and baked into the recording. The camera here is a virtual camera with a
 |---|---|
 | ![Settings window: output folder, format, resolution, frame rate, codec, bitrate, audio and camera options](docs/screenshots/settings.png) | ![Menu bar menu: Start Recording (⇧⌘R), Pause, Show Rec Window, Settings, Reveal Last Recording, Open Recordings Folder, Quit](docs/screenshots/menu.png) |
 
+<img src="docs/screenshots/hide.png" width="300" alt="Hide from recording in the Screen card: Notes is hidden, with a Show button and a menu to hide another app or window">
+
+*Hide from recording: Notes stays on your screen to read from, but Rec leaves it out of the
+preview, the recording and streams.*
+
 ## Reverse-engineered origin
 
 rec-rs is an independent, clean-room-style reimplementation. It was reverse engineered from
@@ -165,6 +170,13 @@ The **main window** contains:
 - **Sources**:
   - Display.
   - Entire display, or a single window.
+  - **Hide from recording**, with the entire display: pick apps or windows to leave out of the
+    preview, the recording and streams while they stay on your screen, such as a script you
+    read from. Changes apply live, also while recording, and reach the file within a quarter
+    of a second. Hiding an app leaves out its sound too. Hiding one window keeps its app's
+    other windows and its sound. Rec remembers hidden apps between launches, but hidden
+    windows only until it quits, because window IDs change. A hidden app that opens during a
+    recording can show for up to a quarter of a second before Rec leaves it out.
   - Camera.
   - Microphone.
   - System audio.
@@ -254,6 +266,9 @@ rec-rs record -r 4k --cam
 
 # one window at native resolution, camera-only scene, ProRes
 rec-rs record --window "Safari" -r native --codec prores
+
+# the whole screen without your notes, which stay on your screen to read from
+rec-rs record --hide-app com.apple.Notes
 rec-rs record --scene cam -o talking-head.mov
 
 # screen and webcam as two files in sync: talk-screen.mov and talk-camera.mov
@@ -271,6 +286,8 @@ frames, and pauses don't count.
 | `-d, --display N` | `1` | Display number from `rec-rs devices` (1 = main). |
 | `--window W` | | Window ID or app/title substring. |
 | `--region X,Y,W,H` | | Crop a display region (points from top-left). |
+| `--hide-app APP` | | Leave an app out of the recording while it stays on screen: bundle ID or name (`rec-rs devices` lists them). Rec leaves out its sound too. Repeat for more apps. |
+| `--hide-window W` | | Leave one window out: window ID or app/title substring. Its app's other windows and sound stay in. Repeat for more windows. |
 | `-r, --resolution` | `1080p` | `720p`, `1080p`, `1440p`, `4k`, `native`, `WxH`: the largest frame with the display's (or window's) shape that fits that size, e.g. 1670x1080 for a 4112x2658 display. Never black bars, never cropped, never upscaled. |
 | `-f, --fps` | `60` | 24, 25, 30, 50, 60, 120. |
 | `--codec` | auto | `h264` up to 1080p, `hevc` above, `prores` (422, `.mov`). |

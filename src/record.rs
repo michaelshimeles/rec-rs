@@ -95,6 +95,9 @@ pub struct Options {
     /// and the recording alike; `Session::set_cam_adjust` changes them live.
     pub cam_adjust: crate::look::Adjust,
     pub pip: PipSpec,
+    /// Apps and windows left out of a display capture; `Session::set_hide`
+    /// changes them live.
+    pub hide: crate::screen::Hide,
     pub cursor: bool,
     pub clicks: bool,
     pub duration: Option<f64>,
@@ -401,6 +404,7 @@ impl Session {
                 let (cw, ch) = capture_size(o);
                 let cfg = ScreenConfig {
                     target,
+                    hide: o.hide.clone(),
                     width: cw,
                     height: ch,
                     fps: o.fps,
@@ -418,7 +422,7 @@ impl Session {
     }
 
     fn stop_sources(&mut self) -> Option<anyhow::Error> {
-        let err = self.screen.take().and_then(|s| s.stop().err());
+        let err = self.screen.take().and_then(|mut s| s.stop().err());
         if let Some(mut s) = self.synth.take() {
             s.stop();
         }
@@ -504,6 +508,14 @@ impl Session {
     /// and the live encode follow.
     pub fn set_volumes(&self, volumes: [crate::mixer::Volume; 2]) {
         self.shared.with(|s| s.set_volumes(volumes));
+    }
+
+    /// Change the apps and windows left out of a display capture live; the
+    /// preview, the file and the live encode all follow.
+    pub fn set_hide(&self, hide: &crate::screen::Hide) {
+        if let Some(s) = &self.screen {
+            s.set_hide(hide.clone());
+        }
     }
 
     pub fn cam_aspect(&self) -> Option<f64> {

@@ -128,6 +128,16 @@ pub struct RecordArgs {
     /// Record a single window: window ID or app/title substring (`rec devices`).
     #[arg(long, value_name = "WINDOW")]
     window: Option<String>,
+    /// Leave an app out of the recording while it stays on your screen (a
+    /// script to read, notes): its bundle ID or name (`rec-rs devices`).
+    /// Repeat for more apps. Rec leaves out its sound too.
+    #[arg(long, value_name = "APP", conflicts_with = "window")]
+    hide_app: Vec<String>,
+    /// Leave a window out of the recording while it stays on your screen:
+    /// window ID or app/title substring (`rec-rs devices`). Repeat for more
+    /// windows. Its app's other windows and its sound stay in.
+    #[arg(long, value_name = "WINDOW", conflicts_with = "window")]
+    hide_window: Vec<String>,
     /// Output size: 720p, 1080p, 1440p, 4k, native, or WIDTHxHEIGHT. The
     /// frame keeps the display's (or window's) aspect ratio and fits inside
     /// this size (1080p of a 16:10 display is 1728x1080), so there are never
@@ -448,6 +458,18 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
     if scene.uses_cam() && webcam.is_none() {
         webcam = Some(None);
     }
+    // A window ID is taken as is: one that closed hides nothing.
+    let hide = screen::Hide {
+        apps: a.hide_app.clone(),
+        windows: a
+            .hide_window
+            .iter()
+            .map(|sel| match sel.parse::<u32>() {
+                Ok(id) => Ok(id),
+                Err(_) => screen::find_window(sel).map(|w| w.id),
+            })
+            .collect::<Result<_>>()?,
+    };
     let mut opts = record::Options {
         output: a.output.unwrap_or_else(default_output),
         size: (0, 0),
@@ -467,6 +489,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
             .transpose()
             .map_err(|e| anyhow::anyhow!("--cam-adjust: {e}"))?
             .unwrap_or_default(),
+        hide,
         pip: PipSpec {
             size: a.pip_size.clamp(0.05, 0.9),
             place: match &a.pip_pos {
@@ -675,6 +698,16 @@ fn devices() -> Result<()> {
         Ok(ws) => {
             for w in ws {
                 println!("  {:>6}  {} — {}  ({}x{} pt)", w.id, w.app, w.title, w.size.0, w.size.1);
+            }
+        }
+        Err(e) => println!("  unavailable: {e}"),
+    }
+    println!("Apps (for --hide-app):");
+    match screen::windows() {
+        Ok(ws) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for w in ws.iter().filter(|w| !w.app.is_empty() && seen.insert((w.app.clone(), w.bundle_id.clone()))) {
+                println!("  {}  [{}]", w.app, w.bundle_id);
             }
         }
         Err(e) => println!("  unavailable: {e}"),
