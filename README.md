@@ -57,6 +57,11 @@ is live and baked into the recording. The camera here is a virtual camera with a
 |---|---|
 | ![Settings window: output folder, format, resolution, frame rate, codec, bitrate, audio and camera options](docs/screenshots/settings.png) | ![Menu bar menu: Start Recording (⇧⌘R), Pause, Show Rec Window, Settings, Reveal Last Recording, Open Recordings Folder, Quit](docs/screenshots/menu.png) |
 
+<img src="docs/screenshots/hide.png" width="300" alt="Hide from recording in the Screen card: Notes is hidden, with a Show button and a menu to hide another app or window">
+
+*Hide from recording: Notes stays on your screen to read from, but Rec leaves it out of the
+preview, the recording and streams.*
+
 ## Reverse-engineered origin
 
 rec-rs is an independent, clean-room-style reimplementation. It was reverse engineered from
