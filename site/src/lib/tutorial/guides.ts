@@ -49,6 +49,8 @@ export const STREAM: Step[] = [
 			{ text: 'Twitch', href: 'https://dashboard.twitch.tv/settings/stream' },
 			' and ',
 			{ text: 'Kick', href: 'https://dashboard.kick.com/channel/stream' },
+			'. For X, make a source in ',
+			{ text: 'Live Studio', href: 'https://x.com/i/live-studio' },
 			'. YouTube can take up to 24 hours to allow your first stream, so do this a day early.'
 		],
 		alt: "A hidden stream key on a platform's website, and a click on Copy."
@@ -56,7 +58,7 @@ export const STREAM: Step[] = [
 	{
 		title: 'Turn on your platforms',
 		body: [
-			'In Rec, scroll down to Stream and switch on YouTube, Twitch or Kick. Turn on more than one and Rec streams to all of them. Add Server takes any other RTMP or WHIP address.'
+			'In Rec, scroll down to Stream and switch on YouTube, Twitch, Kick or X. Turn on more than one and Rec streams to all of them. Add Server takes any other RTMP or WHIP address.'
 		],
 		alt: 'The Stream section of the Rec sidebar with YouTube on, and Twitch being switched on.'
 	},
@@ -70,15 +72,15 @@ export const STREAM: Step[] = [
 	{
 		title: 'Click Go Live',
 		body: [
-			'Set your title on the platform first. YouTube puts you on air as soon as Rec connects, so set the stream to Private there for a practice run.'
+			'Set your title on the platform first. YouTube puts you on air as soon as Rec connects, so set the stream to Private there for a practice run. On X, also press Go Live in Live Studio.'
 		],
 		alt: 'Clicking Go Live on 2 Destinations. YouTube and Twitch both connect and show a red dot.'
 	},
 	{
 		title: 'Watch it, then stop',
 		body: [
-			'Each platform shows its time, bitrate and dropped frames. Press ⇧⌘R if you want a recording too. Stop Streaming ends every stream.'
+			'Each platform shows its time and bitrate, and any frames it dropped. Press ⇧⌘R if you want a recording too. Stop Streaming ends every stream.'
 		],
-		alt: 'The live time, bitrate and dropped frames for YouTube and Twitch, then a click on Stop Streaming.'
+		alt: 'The live time and bitrate for YouTube and Twitch, then a click on Stop Streaming.'
 	}
 ];

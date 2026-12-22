@@ -82,7 +82,7 @@
 		},
 		{
 			title: 'Replay and go live',
-			body: 'Keep the last 15 to 300 seconds in memory and save them with ⇧⌘S. Stream to YouTube, Twitch or any RTMP or WHIP server, with or without recording.',
+			body: 'Keep the last 15 to 300 seconds in memory and save them with ⇧⌘S. Stream to YouTube, Twitch, Kick, X or any RTMP or WHIP server, with or without recording.',
 			Visual: LiveCard
 		},
 		{
