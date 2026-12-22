@@ -19,10 +19,12 @@ Work from top to bottom. Each part ships as its own PR.
 - [x] Wait as long as a big file needs to finish saving. `src/writer.rs` gives up after 60 s.
 - [x] Add a "Record when I go live" switch.
 - [x] Send a macOS notification when a recording or stream stops or reconnects.
-- [ ] Record and stream for 6 hours with the screen, camera and mic. Check for gaps, audio sync
-      and memory growth. The longest test so far is 30 minutes.
-- [ ] Force each failure during a test: capture stopped, disk full, network lost, display
-      unplugged, mic unplugged. The file must play and the stream must come back.
+- [x] Keep the picture moving after a frame arrives late. The first 6-hour run lost no frame but
+      its picture stood still 36 times, for up to 8 s, and its check missed it.
+- [ ] Pass a 6-hour run with generated sources on the fixed code (`scripts/longrun.sh 21600 DIR`).
+- [ ] Record and stream for hours with the real screen, camera and mic.
+- [x] Force failures with generated sources: capture stopped, disk full, network lost, mic lost.
+- [ ] Unplug a real display, mic and camera during a recording and a stream.
 
 ## 2. X
 
