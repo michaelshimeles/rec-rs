@@ -134,8 +134,12 @@ pub struct Settings {
     pub fps: u32,
     /// Mb/s; None = automatic.
     pub bitrate_mbps: Option<f64>,
-    /// 1-based display number.
+    /// 1-based display number (`screen::displays` order).
     pub display: usize,
+    /// `display` counts from the main display. False for a file from before
+    /// 0.2.0, whose number is a place in macOS's own list, until the app has
+    /// seen the displays and looked up the new number.
+    pub main_display_first: bool,
     pub scene: Scene,
     /// Camera unique ID; None = system default.
     pub camera: Option<String>,
@@ -237,6 +241,7 @@ impl Default for Settings {
             fps: 60,
             bitrate_mbps: None,
             display: 1,
+            main_display_first: true,
             scene: Scene::Screen,
             camera: None,
             camera_resolution: CamResolution::Hd720,
@@ -344,6 +349,9 @@ impl Settings {
     fn from_json(text: &str) -> Option<Settings> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
         let mut s: Settings = serde_json::from_value(v.clone()).ok()?;
+        if v.get("display").is_some() && v.get("main_display_first").is_none() {
+            s.main_display_first = false;
+        }
         if v.get("stream_dests").is_none()
             && let Some(old) = v.get("stream_dest").and_then(|d| d.as_str())
         {
@@ -866,6 +874,15 @@ mod tests {
         // Settings saved before mute existed load unmuted.
         let old: Settings = serde_json::from_str(r#"{"mic_gain_db": 3.5}"#).unwrap();
         assert_eq!(old.volumes()[1], Volume { db: 3.5, muted: false });
+    }
+
+    #[test]
+    fn display_numbers_from_before_0_2_0_are_marked() {
+        assert!(!Settings::from_json(SETTINGS_0_1_2).unwrap().main_display_first);
+        assert!(Settings::from_json(r#"{"scene": "screen"}"#).unwrap().main_display_first, "no display was saved");
+        let new = serde_json::to_string(&Settings { display: 2, ..Default::default() }).unwrap();
+        let new = Settings::from_json(&new).unwrap();
+        assert!(new.main_display_first && new.display == 2);
     }
 
     /// A settings file written by Rec 0.1.2, before camera resolution and

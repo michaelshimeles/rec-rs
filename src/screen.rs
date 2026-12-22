@@ -9,7 +9,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2};
+use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVPixelBuffer;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString};
@@ -22,6 +22,9 @@ use crate::writer::AudioKind;
 
 pub struct DisplayInfo {
     pub id: u32,
+    /// Its place in macOS's own list, from 1. Rec numbered displays by that
+    /// up to 0.1.3.
+    pub listed: usize,
     pub points: (i64, i64),
     pub pixels: (usize, usize),
     pub display: Retained<SCDisplay>,
@@ -50,18 +53,24 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
     }
 }
 
+/// The connected displays, the main one first: their numbers in the app and
+/// for `--display` count from 1 in this order. macOS lists them in an order
+/// of its own, where the main one can be anywhere.
 pub fn displays() -> Result<Vec<DisplayInfo>> {
     let content = shareable_content()?;
     let mut out = vec![];
-    for d in unsafe { content.displays() }.iter() {
+    for (i, d) in unsafe { content.displays() }.iter().enumerate() {
         let id = unsafe { d.displayID() };
         let mode = CGDisplayCopyDisplayMode(id);
         let pixels = (
             CGDisplayMode::pixel_width(mode.as_deref()),
             CGDisplayMode::pixel_height(mode.as_deref()),
         );
-        out.push(DisplayInfo { id, points: unsafe { (d.width() as i64, d.height() as i64) }, pixels, display: d });
+        let points = unsafe { (d.width() as i64, d.height() as i64) };
+        out.push(DisplayInfo { id, listed: i + 1, points, pixels, display: d });
     }
+    let main = CGMainDisplayID();
+    out.sort_by_key(|d| d.id != main);
     Ok(out)
 }
 
