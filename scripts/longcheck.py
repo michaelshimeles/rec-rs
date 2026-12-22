@@ -46,7 +46,9 @@ def main():
     offsets = []
     with tempfile.TemporaryDirectory() as d:
         for k in range(13):
-            at = min(k * dur / 12, dur - 8)
+            # On a whole second, which is on the frame grid: a cut between
+            # frames would shift the picture by part of a frame.
+            at = float(int(min(k * dur / 12, dur - 8)))
             clip = os.path.join(d, f"{k}.mov")
             sc.run(["ffmpeg", "-v", "error", "-ss", f"{at:.3f}", "-i", path, "-t", "7", "-map", "0:v:0", "-map", "0:a:1",
                     "-c:v", "libx264", "-preset", "ultrafast", "-vf", "scale=320:-2", "-c:a", "pcm_s16le", clip])
