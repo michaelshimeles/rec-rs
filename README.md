@@ -221,7 +221,7 @@ The **main window** contains:
   While you are live you can turn a destination on or off without touching the others. With a
   signed-in account the card also shows how many people are watching.
 
-  **Sign in** to YouTube or Twitch and Rec fetches the stream key by itself, and sets the title
+  **Sign in** to YouTube, Twitch or X and Rec fetches the stream key by itself, and sets the title
   you type at the top of the card, also while you are live. For YouTube, Rec makes the broadcast
   (public, unlisted or private) and ends it when you stop. If Rec or the Mac crashes, the next Go
   Live goes on in the same broadcast, so its viewers stay. See [Accounts](#accounts).
@@ -229,7 +229,8 @@ The **main window** contains:
   **Chat** in the toolbar (⌘J) shows the chats in a window of their own. See
   [Chat](#chat).
 
-  X needs a source: make one in [Live Studio](https://x.com/i/live-studio) and copy its key, and
+  With an X account signed in, Go Live also starts the broadcast on X, announced in a post
+  unless you turn that off, and Stop Streaming ends it. Without one, X needs a source: make one in [Live Studio](https://x.com/i/live-studio) and copy its key, and
   its server URL if that differs from the one Rec fills in. (Sources from before November 2026
   have another server.) X shows the stream once you also press Go Live there. It takes H.264 up to
   40 Mb/s and at most 128 kb/s of audio, so Rec keeps to that.
@@ -415,16 +416,22 @@ environment). Otherwise you make your own, once, and paste it in Settings under 
   user, and Google ends the sign-in after 7 days. Set the status to In production to keep it. For
   your own use that needs no review, and Google shows a warning page that you can pass.
 
+- **X.** In the [X developer console](https://console.x.com), make an app of the type Native App
+  with read and write permission and `http://127.0.0.1:43117/callback` as its callback URL. Rec
+  needs its client ID, and its bearer token if you want X chat. X charges the app's owner for API
+  use, and it may have to approve the app for its Livestream API first. Streaming with a key from
+  Live Studio needs none of this.
+
 Rec keeps the registrations and the sign-ins in the Keychain. It renews them as they expire, and
 signing out also cancels them with the platform. Live streaming has to be on for your YouTube
 channel, which can take a day the first time.
 
 ### Chat
 
-The chat window has the YouTube and Twitch chats of the accounts you signed in to, in one list. A
+The chat window has the YouTube, Twitch and X chats of the accounts you signed in to, in one list. A
 mark shows where each message comes from, with badges for moderators, members and VIPs, amounts
 for Super Chats and cheers, and lines for new members, subs and raids. Messages that a moderator
-removes are struck out. Type a reply and press Return to send it to both, or pick one.
+removes are struck out. Type a reply and press Return to send it to all of them, or pick one.
 
 - **Viewers don't see it.** Like every Rec window it is left out of display recordings and
   streams. That also fits Twitch's rules, which allow combining chats for your own use but not
@@ -436,9 +443,11 @@ removes are struck out. Type a reply and press Return to send it to both, or pic
   day's units are gone it spreads the rest over the next 6 hours. No message is lost, they only
   come later.
 - **When a connection drops,** Rec connects again. YouTube's chat goes on from where it was.
-  Twitch doesn't repeat what was said meanwhile, so a line in the list says that some is missing.
-- X and Kick chat aren't there yet. X's needs access to its Livestream API, and Kick only sends
-  its chat to a public web address.
+  Twitch and X don't repeat what was said meanwhile, so a line in the list says so.
+- Kick chat isn't there. Kick only sends its chat to a public web address, so it would take a
+  server.
+- **Tested against stand-ins.** The sign-ins and chats follow each platform's documentation and
+  are tested against `scripts/fakeapis.py`, not against real accounts yet.
 
 ### Long recordings and streams
 
@@ -647,8 +656,8 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/compose.rs` | CoreImage scenes and webcam overlay |
 | `src/separate.rs` | Separate screen and camera files: naming, the camera file's size and picture |
 | `src/mixer.rs` | Real-time audio mixer, faders (level, mute, gain ramps) |
-| `src/chat/` | The chats of the signed-in platforms: Twitch EventSub, YouTube's chat stream, the shared list |
-| `src/accounts/` | YouTube and Twitch sign-ins: tokens, stream keys, titles, broadcasts |
+| `src/chat/` | The chats of the signed-in platforms: Twitch EventSub, YouTube's chat stream, X's activity stream, the shared list |
+| `src/accounts/` | YouTube, Twitch and X sign-ins: tokens, stream keys, titles, broadcasts |
 | `src/live/` | Shared live encode (VideoToolbox H.264, AAC/Opus), replay buffer, RTMP/RTMPS and WHIP outputs, Keychain |
 | `src/tcc.rs` | Permissions and responsibility disclaim |
 | `src/probe.rs` | AVFoundation verification |

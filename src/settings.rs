@@ -178,6 +178,8 @@ pub struct Settings {
     /// The stream's title, for the signed-in accounts.
     pub stream_title: String,
     pub youtube_visibility: crate::accounts::youtube::Visibility,
+    /// Announce an X broadcast in a post, as X does by default.
+    pub x_post: bool,
     /// The YouTube broadcast that is on, to go on with it if Rec quits
     /// before ending it.
     pub open_broadcast: Option<String>,
@@ -264,6 +266,7 @@ impl Default for Settings {
             stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest::new(id, *id == "youtube")).collect(),
             stream_title: String::new(),
             youtube_visibility: Default::default(),
+            x_post: true,
             open_broadcast: None,
             soon_title: "Starting soon".into(),
             soon_minutes: 5,
@@ -460,6 +463,7 @@ impl Settings {
             chat_open: d.chat_open,
             stream_title: d.stream_title.clone(),
             youtube_visibility: d.youtube_visibility,
+            x_post: d.x_post,
             open_broadcast: d.open_broadcast.clone(),
             replay_enabled: d.replay_enabled,
             replay_secs: d.replay_secs,

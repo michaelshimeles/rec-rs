@@ -1,15 +1,13 @@
 //! YouTube: signing in through the browser, a broadcast with its title and
 //! stream key, and viewers.
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::http::{self, Response};
-use super::{Accounts, Client, Service, Tokens, quota};
+use super::{Accounts, Client, Service, Tokens, loopback, quota};
 
 /// Manage broadcasts and take part in their chat.
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.force-ssl";
@@ -22,14 +20,10 @@ fn token_url() -> String {
     http::base("google-token", "https://oauth2.googleapis.com/token")
 }
 
-/// Google's flow for desktop apps: its page sends the browser back to a
-/// port Rec listens on, with a code that only works with the secret made
-/// here (PKCE).
+/// Google's flow for desktop apps, through the browser.
 pub fn sign_in(a: &Accounts, c: &Client, attempt: u64, open: fn(&str)) -> Result<Tokens> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let (verifier, state) = (http::random(48), http::random(16));
-    let challenge = http::base64url(&http::sha256(verifier.as_bytes()));
+    let page = loopback::Page::open(0)?;
+    let redirect = format!("http://127.0.0.1:{}", page.port()?);
     let url = format!(
         "{}?{}",
         http::base("google-auth", "https://accounts.google.com/o/oauth2/v2/auth"),
@@ -38,9 +32,9 @@ pub fn sign_in(a: &Accounts, c: &Client, attempt: u64, open: fn(&str)) -> Result
             ("redirect_uri", &redirect),
             ("response_type", "code"),
             ("scope", SCOPE),
-            ("code_challenge", &challenge),
+            ("code_challenge", &page.challenge()),
             ("code_challenge_method", "S256"),
-            ("state", &state),
+            ("state", &page.state),
             // A refresh token, also when signing in again.
             ("access_type", "offline"),
             ("prompt", "consent"),
@@ -48,12 +42,12 @@ pub fn sign_in(a: &Accounts, c: &Client, attempt: u64, open: fn(&str)) -> Result
     );
     a.waiting(Service::YouTube, attempt, &url, None);
     open(&url);
-    let code = wait_for_code(&listener, &state, || a.current(Service::YouTube, attempt))?;
+    let code = page.wait("YouTube", || a.current(Service::YouTube, attempt))?;
     let fields = [
         ("client_id", c.id.as_str()),
         ("client_secret", &c.secret),
         ("code", &code),
-        ("code_verifier", &verifier),
+        ("code_verifier", &page.verifier),
         ("grant_type", "authorization_code"),
         ("redirect_uri", &redirect),
     ];
@@ -64,62 +58,6 @@ pub fn sign_in(a: &Accounts, c: &Client, attempt: u64, open: fn(&str)) -> Result
     t.user = ch["id"].as_str().context("this Google account has no YouTube channel")?.into();
     t.name = ch["snippet"]["title"].as_str().unwrap_or("YouTube").into();
     Ok(t)
-}
-
-/// The code from the browser's visit to our port.
-fn wait_for_code(listener: &TcpListener, state: &str, wanted: impl Fn() -> bool) -> Result<String> {
-    listener.set_nonblocking(true)?;
-    let end = Instant::now() + Duration::from_secs(600);
-    loop {
-        if !wanted() {
-            bail!("cancelled");
-        }
-        if Instant::now() > end {
-            bail!("nobody finished signing in to Google");
-        }
-        let Ok((mut c, _)) = listener.accept() else {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        };
-        c.set_nonblocking(false)?;
-        c.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut req = vec![];
-        let mut buf = [0; 2048];
-        while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 16_384 {
-            match c.read(&mut buf) {
-                Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
-                _ => break,
-            }
-        }
-        let answer = parse_redirect(&String::from_utf8_lossy(&req), state);
-        let text = match &answer {
-            Some(Ok(_)) => "Rec is signed in to YouTube. You can close this page.",
-            Some(Err(_)) => "Rec isn't signed in. You can close this page and try again in Rec.",
-            // The browser also asks for an icon.
-            None => "",
-        };
-        let body = format!("<!doctype html><meta charset=utf-8><title>Rec</title><body style=\"font:17px system-ui;margin:4em auto;max-width:30em\"><p>{text}");
-        let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
-        let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        if let Some(a) = answer {
-            return a;
-        }
-    }
-}
-
-/// The code (or refusal) in the redirect's request. None for other requests
-/// and for a visit that isn't from the sign-in started here.
-fn parse_redirect(request: &str, state: &str) -> Option<Result<String>> {
-    let target = request.lines().next()?.split(' ').nth(1)?;
-    let (_, q) = target.split_once('?')?;
-    let get = |k: &str| q.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| http::decode(v));
-    if get("state")? != state {
-        return None;
-    }
-    if let Some(e) = get("error") {
-        return Some(Err(anyhow!("{}", if e == "access_denied" { "you didn't allow Rec to use YouTube".into() } else { e })));
-    }
-    get("code").map(Ok)
 }
 
 pub fn refresh(c: &Client, token: &str) -> Result<Response> {
@@ -338,18 +276,6 @@ fn rfc3339(t: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn redirects() {
-        let ok = "GET /?state=abc&code=4%2F0AeanS&scope=x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-        assert_eq!(parse_redirect(ok, "abc").unwrap().unwrap(), "4/0AeanS");
-        // Someone else's code is never taken.
-        assert!(parse_redirect(ok, "other").is_none());
-        assert!(parse_redirect("GET /?code=4 HTTP/1.1", "abc").is_none());
-        assert!(parse_redirect("GET /favicon.ico HTTP/1.1", "abc").is_none());
-        let no = parse_redirect("GET /?error=access_denied&state=abc HTTP/1.1", "abc").unwrap();
-        assert!(no.unwrap_err().to_string().contains("didn't allow"));
-    }
 
     #[test]
     fn times() {

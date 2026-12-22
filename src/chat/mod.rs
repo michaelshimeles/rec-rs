@@ -2,6 +2,7 @@
 //! thread that keeps its connection up and hands over what arrives.
 
 mod twitch;
+mod x;
 mod youtube;
 
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
-use crate::accounts::{Accounts, Service, twitch as twitch_api, youtube as youtube_api};
+use crate::accounts::{Accounts, COUNT, Service, twitch as twitch_api, x as x_api, youtube as youtube_api};
 
 /// Messages kept; older ones go.
 const KEEP: usize = 1000;
@@ -78,6 +79,8 @@ pub enum Status {
     NoStream,
     Connecting,
     On,
+    /// Something is missing in the settings.
+    Setup(String),
     /// Down for this reason; it keeps trying.
     Down(String),
 }
@@ -86,7 +89,7 @@ pub enum Status {
 pub struct Log {
     pub messages: VecDeque<Message>,
     /// By `Service`.
-    pub status: [Status; 2],
+    pub status: [Status; COUNT],
     /// Why the last reply wasn't sent.
     pub error: Option<String>,
 }
@@ -158,7 +161,7 @@ impl Nudge {
 
 pub struct Chat {
     sink: Arc<Sink>,
-    feeds: [Option<Feed>; 2],
+    feeds: [Option<Feed>; COUNT],
 }
 
 /// Where a reply goes.
@@ -166,26 +169,45 @@ pub struct Chat {
 #[serde(rename_all = "kebab-case")]
 pub enum To {
     #[default]
-    Both,
+    All,
     YouTube,
     Twitch,
+    X,
+}
+
+/// The live broadcasts Rec made, which their chats belong to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Broadcasts {
+    /// YouTube's chat ID.
+    pub youtube: Option<String>,
+    /// X's broadcast ID.
+    pub x: Option<String>,
 }
 
 impl To {
+    pub fn only(s: Service) -> To {
+        match s {
+            Service::YouTube => To::YouTube,
+            Service::Twitch => To::Twitch,
+            Service::X => To::X,
+        }
+    }
+
     pub fn includes(self, s: Service) -> bool {
-        matches!((self, s), (To::Both, _) | (To::YouTube, Service::YouTube) | (To::Twitch, Service::Twitch))
+        self == To::All || self == To::only(s)
     }
 }
 
 impl Chat {
     pub fn new(changed: fn()) -> Chat {
-        Chat { sink: Arc::new(Sink { log: Mutex::default(), changed }), feeds: [None, None] }
+        Chat { sink: Arc::new(Sink { log: Mutex::default(), changed }), feeds: Default::default() }
     }
 
-    /// Read the chats of the signed-in platforms while `on`. `broadcast` is
-    /// the chat of the YouTube broadcast Rec made; without one the feed looks
-    /// for a broadcast that is live on the channel.
-    pub fn sync(&mut self, a: &Accounts, on: bool, broadcast: Option<&str>) {
+    /// Read the chats of the signed-in platforms while `on`. Without a
+    /// YouTube broadcast of Rec's, that feed looks for one that is live on
+    /// the channel.
+    pub fn sync(&mut self, a: &Accounts, on: bool, live: &Broadcasts) {
+        let broadcast = live.youtube.as_deref();
         for s in Service::ALL {
             let want = (on && a.signed_in(s)).then(|| {
                 let channel = a.channel(s).map(|(id, _)| id).unwrap_or_default();
@@ -208,6 +230,7 @@ impl Chat {
             std::thread::spawn(move || match s {
                 Service::Twitch => twitch::run(&a, &sink, &stop, &nudge),
                 Service::YouTube => youtube::run(&a, &sink, &stop, &nudge, chat),
+                Service::X => x::run(&a, &sink, &stop, &nudge),
             });
             *slot = Some(feed);
         }
@@ -215,7 +238,7 @@ impl Chat {
 
     /// Send a reply in the background. What the platforms show comes back
     /// through the feeds.
-    pub fn say(&self, a: &Accounts, to: To, broadcast: Option<String>, text: String) {
+    pub fn say(&self, a: &Accounts, to: To, live: Broadcasts, text: String) {
         let nudge = self.feeds[Service::YouTube as usize].as_ref().map(|f| f.nudge.clone());
         let (a, sink) = (a.clone(), self.sink.clone());
         sink.edit(|l| l.error = None);
@@ -224,9 +247,10 @@ impl Chat {
                 match s {
                     Service::Twitch => twitch_api::say(&a, &text),
                     Service::YouTube => {
-                        let chat = broadcast.clone().map_or_else(|| youtube_api::live_chat(&a), |c| Ok(Some(c)))?;
+                        let chat = live.youtube.clone().map_or_else(|| youtube_api::live_chat(&a), |c| Ok(Some(c)))?;
                         youtube_api::say(&a, &chat.context("no live stream to write to")?, &text)
                     }
+                    Service::X => x_api::say(&a, live.x.as_deref().context("no live stream to write to")?, &text),
                 }
             };
             let failed: Vec<String> = Service::ALL
@@ -250,6 +274,48 @@ impl Chat {
     /// Look at the list without copying it.
     pub fn view<R>(&self, f: impl FnOnce(&Log) -> R) -> R {
         f(&self.sink.log.lock().unwrap())
+    }
+}
+
+/// Cuts a JSON array, or a line of JSON objects, that arrives in pieces into
+/// its objects.
+#[derive(Default)]
+struct Objects {
+    buf: Vec<u8>,
+    depth: usize,
+    text: bool,
+    escaped: bool,
+}
+
+impl Objects {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        let mut out = vec![];
+        for &b in bytes {
+            // Between objects: the array's own brackets, commas and line ends.
+            if self.depth == 0 && b != b'{' {
+                continue;
+            }
+            self.buf.push(b);
+            if self.text {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.text = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.text = true,
+                b'{' => self.depth += 1,
+                b'}' => self.depth -= 1,
+                _ => {}
+            }
+            if self.depth == 0 {
+                out.push(String::from_utf8_lossy(&std::mem::take(&mut self.buf)).into_owned());
+            }
+        }
+        out
     }
 }
 

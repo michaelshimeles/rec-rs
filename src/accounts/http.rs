@@ -37,7 +37,7 @@ impl Response {
 
     pub fn message(&self) -> String {
         let j = &self.json;
-        let text = [&j["error"]["message"], &j["error_description"], &j["message"], &j["error"]].into_iter().find_map(Value::as_str);
+        let text = [&j["error"]["message"], &j["error_description"], &j["message"], &j["detail"], &j["error"], &j["title"]].into_iter().find_map(Value::as_str);
         // Google's messages can carry links.
         let text = text.map(strip_tags).filter(|t| !t.is_empty());
         text.unwrap_or_else(|| format!("the server answered {}", self.status))
@@ -78,9 +78,15 @@ pub fn send(method: &str, url: &str, headers: &[(&str, String)], body: Option<&V
 
 /// POST form fields, as OAuth wants them.
 pub fn form(url: &str, fields: &[(&str, &str)]) -> Result<Response> {
-    let text = query(fields);
-    let req = ureq::http::Request::post(url).header("Content-Type", "application/x-www-form-urlencoded").body(text)?;
-    finish(req, url)
+    form_with(url, &[], fields)
+}
+
+pub fn form_with(url: &str, headers: &[(&str, String)], fields: &[(&str, &str)]) -> Result<Response> {
+    let mut req = ureq::http::Request::post(url).header("Content-Type", "application/x-www-form-urlencoded");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    finish(req.body(query(fields))?, url)
 }
 
 fn finish(req: ureq::http::Request<String>, url: &str) -> Result<Response> {
@@ -125,6 +131,13 @@ pub fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Base64 as in HTTP's Basic authentication.
+pub fn base64(data: &[u8]) -> String {
+    let s = base64url(data).replace('-', "+").replace('_', "/");
+    let pad = (4 - s.len() % 4) % 4;
+    s + &"=".repeat(pad)
+}
+
 /// Base64 for URLs, without padding.
 pub fn base64url(data: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -165,6 +178,8 @@ mod tests {
         // The example of RFC 7636 (PKCE), appendix B.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(base64url(&sha256(verifier.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(base64(b"client:secret?>"), "Y2xpZW50OnNlY3JldD8+");
+        assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(random(32).len(), 43);
         assert_ne!(random(32), random(32));
     }

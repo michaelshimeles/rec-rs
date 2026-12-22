@@ -117,7 +117,7 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                     if ui.button("Settings…").on_hover_text("Output, codec, resolution, audio (⌘,)").clicked() {
                         st.cmds.push(Cmd::ShowSettings);
                     }
-                    if ui.button("Chat").on_hover_text("YouTube and Twitch chat in one window. Viewers don't see it (⌘J)").clicked() {
+                    if ui.button("Chat").on_hover_text("YouTube, Twitch and X chat in one window. Viewers don't see it (⌘J)").clicked() {
                         st.cmds.push(Cmd::ShowChat);
                     }
                     if !st.hotkey_ok {
@@ -1196,12 +1196,14 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         let running = st.streams.iter().find(|x| x.dest == *d);
         if live && (running.is_some() || st.going_live) {
             stream_status(ui, running);
-            if x {
+            if x && running.is_some_and(|r| r.starting_on_x()) {
+                w::hint(ui, "X has the video. Starting the broadcast…");
+            } else if x && !st.accounts.signed_in(Service::X) {
                 x_studio(ui, "X shows it once you press Go Live in Live Studio.");
             }
             continue;
         }
-        if x {
+        if x && !st.accounts.signed_in(Service::X) {
             x_studio(ui, "Make a source in Live Studio, then copy its server URL and key.");
             let usual = crate::live::destination_url("x");
             let mut server = url.clone();
@@ -1222,6 +1224,9 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
                         let opts: Vec<(Visibility, String)> = Visibility::ALL.iter().map(|(v, l)| (*v, l.to_string())).collect();
                         combo(ui, "visibility", &mut s.youtube_visibility, &opts, !busy);
                     });
+                }
+                if service == Service::X {
+                    w::row(ui, "Announce in a post", |ui| w::switch(ui, &mut s.x_post, !busy)).on_hover_text("X posts a link to the stream from your account");
                 }
                 continue;
             }
@@ -1332,7 +1337,7 @@ fn title_field(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         let bw = if changed { 62.0 } else { 0.0 };
         let gap = if changed { ui.spacing().item_spacing.x } else { 0.0 };
         let field = egui::TextEdit::singleline(&mut s.stream_title).id_salt("stream-title").margin(vec2(8.0, 4.0)).hint_text("Stream title").char_limit(140);
-        ui.add_sized(vec2(ui.available_width() - bw - gap, 24.0), field).on_hover_text("The title on YouTube and Twitch (YouTube keeps the first 100 characters)");
+        ui.add_sized(vec2(ui.available_width() - bw - gap, 24.0), field).on_hover_text("The title on every platform you are signed in to (YouTube keeps the first 100 characters)");
         if changed && ui.add(egui::Button::new("Update").min_size(vec2(bw, 24.0))).clicked() {
             st.cmds.push(Cmd::UpdateTitle);
         }
@@ -1452,6 +1457,10 @@ fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
             "In the Google Cloud console, make a project, turn on the YouTube Data API v3, and create an OAuth client of the type Desktop app. Add yourself as a test user. Then paste its ID and secret here.",
             "https://console.cloud.google.com/apis/credentials",
         ),
+        Service::X => (
+            "In X's developer console, make an app of the type Native App that can read and write, with http://127.0.0.1:43117/callback as its callback URL. Paste its client ID, and its bearer token if you want X chat. X charges you for what the app uses.",
+            "https://console.x.com",
+        ),
         Service::Twitch => (
             "In the Twitch developer console, register an app of the type Public, with http://localhost as its redirect URL. Then paste its client ID here.",
             "https://dev.twitch.tv/console/apps/create",
@@ -1460,7 +1469,7 @@ fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
     w::hint(ui, steps);
     let c = &mut st.client_inputs[service as usize];
     ui.horizontal(|ui| {
-        let n = if service == Service::YouTube { 2.0 } else { 1.0 };
+        let n = if service == Service::Twitch { 1.0 } else { 2.0 };
         let width = ((ui.available_width() - 160.0) / n - ui.spacing().item_spacing.x).max(80.0);
         let field = |ui: &mut Ui, text: &mut String, hint: &str, secret: bool| {
             ui.add_sized(vec2(width, 24.0), egui::TextEdit::singleline(text).hint_text(hint).password(secret).margin(vec2(8.0, 4.0)));
@@ -1469,13 +1478,16 @@ fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
         if service == Service::YouTube {
             field(ui, &mut c.secret, "Client secret", true);
         }
-        let full = !c.id.trim().is_empty() && (service == Service::Twitch || !c.secret.trim().is_empty());
+        if service == Service::X {
+            field(ui, &mut c.bearer, "Bearer token", true);
+        }
+        let full = !c.id.trim().is_empty() && (service != Service::YouTube || !c.secret.trim().is_empty());
         let save = ui.add_enabled(full, egui::Button::new("Save")).clicked();
         if ui.button("Open Console").on_hover_text(page).clicked() {
             super::macos::open_url(page);
         }
         if save {
-            let client = crate::accounts::Client { id: c.id.trim().into(), secret: c.secret.trim().into() };
+            let client = crate::accounts::Client { id: c.id.trim().into(), secret: c.secret.trim().into(), bearer: c.bearer.trim().into() };
             *c = Default::default();
             st.client_edit = None;
             if let Err(e) = st.accounts.set_client(service, Some(client)) {

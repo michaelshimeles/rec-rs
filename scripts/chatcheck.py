@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check Rec's chat window end to end without accounts: run the app against
-`fakeapis.py`, send messages on both platforms, and make trouble (expired
+`fakeapis.py`, send messages on every platform, and make trouble (expired
 tokens, a dropped connection, a move to another server). Every message has to
 arrive once, soon, and in the right state.
 
@@ -36,7 +36,8 @@ def main():
         f.write("logLevel: warn\nrtsp: false\nhls: false\nsrt: false\nmoq: false\nwebrtc: false\nrtmpAddress: :19350\npaths:\n  all_others:\n")
     json.dump({"scene": "screen", "mic_enabled": False, "stream_title": "Chat test", "stream_dests": [
         {"dest": "youtube", "enabled": True, "server": "rtmp://127.0.0.1:19350/live2"},
-        {"dest": "twitch", "enabled": True, "server": "rtmp://127.0.0.1:19350/app"}]}, open(OUT + "/settings.json", "w"))
+        {"dest": "twitch", "enabled": True, "server": "rtmp://127.0.0.1:19350/app"},
+        {"dest": "x", "enabled": True, "server": "rtmp://127.0.0.1:19350/x"}]}, open(OUT + "/settings.json", "w"))
     for f in ("api.log", "secrets.json", "youtube-quota.json"):
         if os.path.exists(f"{OUT}/{f}"):
             os.remove(f"{OUT}/{f}")
@@ -59,19 +60,22 @@ def main():
         return False
 
     try:
-        check(until("chat on at", 30), "both chats connect after signing in and going live")
+        check(until("chat on at", 40), "the three chats connect after signing in and going live")
         say("twitch", "Ann", "hi from twitch", badges=["moderator", "subscriber"], color="#0000FF")
         say("youtube", "Bob", "hi from youtube", badges=["member"])
         say("twitch", "Kenji", "こんにちは 你好 안녕 مرحبا 🎉")
         say("youtube", "Cleo", "take my money", type="superChatEvent", extra={"superChatDetails": {"amountDisplayString": "$5.00", "userComment": "take my money"}})
         say("youtube", "Dan", "Welcome to the crew, Dan!", type="newSponsorEvent")
+        say("x", "Xena", "hi from x", badges=["member"])
         # Twitch may deliver an event twice.
         control(chat="twitch", user="Ann", text="hi from twitch", id="hi from twitch")
         time.sleep(1)
         control(delete="twitch", id="hi from twitch")
         say("youtube", "Rude", "something rude")
+        say("x", "Rude", "rude on x")
         time.sleep(1)
         control(delete="youtube", id="something rude")
+        control(delete="x", id="rude on x")
         say("youtube", "Eve", "say it")
         until("hello from Rec", 5)
         time.sleep(1)
@@ -83,8 +87,10 @@ def main():
         time.sleep(1.5)
         say("twitch", "Gus", "after the move")
         control(drop=True)
-        until("chat reconnected", 20)
+        until("Twitch chat reconnected", 20)
+        until("X chat reconnected", 20)
         say("twitch", "Hal", "after the drop")
+        say("x", "Zed", "x after the drop")
         # Nobody talks for a while, then someone does.
         time.sleep(float(os.environ.get("QUIET", "12")))
         say("youtube", "Ivy", "after a quiet spell")
@@ -111,19 +117,24 @@ def main():
     slow = {k: at[k][0] - t for k, t in sent.items() if k in at}
     check(max((v for k, v in slow.items() if "quiet" not in k[1] and "expired" not in k[1]), default=99) < 1.0, "messages show within a second while people talk")
     check(slow.get(("youtube", "after a quiet spell"), 99) < 16, "and within 15 s after a quiet spell")
-    final = [l for l in text.splitlines() if re.match(r"selftest: (Twitch|YouTube) ", l)]
+    final = [l for l in text.splitlines() if re.match(r"selftest: (Twitch|YouTube|X) ", l)]
     line = lambda part: next((l for l in final if part in l), "")
     check("removed=true" in line("hi from twitch"), "a message removed on Twitch is struck out")
     check("removed=true" in line("something rude"), "a message removed on YouTube is struck out")
+    check("removed=true" in line("rude on x"), "a message removed on X is struck out")
     check('Paid("$5.00")' in line("take my money"), "a Super Chat shows its amount")
     check("[Moderator, Member]" in line("hi from twitch"), "badges come through")
-    check(sum("hello from Rec" in l and "[Owner]" in l for l in final) == 2, "a reply goes to both chats")
+    check(sum("hello from Rec" in l for l in final) == 3, "a reply goes to every chat")
     check("Messages sent in between are missing" in text, "a dropped Twitch connection says that messages are missing")
     check("reconnecting" not in text.split("goodbye")[0], "the streams stay connected meanwhile")
-    check("status=[On, On] error=None" in text, "both chats are on at the end")
+    check("status=[On, On, On] error=None" in text, "every chat is on at the end")
     calls = [json.loads(l) for l in open(OUT + "/api.log")]
     check(any(c["body"].get("grant_type") == "refresh_token" and c["path"] == "google-token" for c in calls), "an expired YouTube token is renewed")
     check(sum(c["path"] == "twitch-api/chat/messages" for c in calls) == 1, "one message sent to Twitch")
+    live = [c["body"] for c in calls if c["path"] == "x-api/broadcasts" and c["method"] == "POST"]
+    check(live == [{"source_id": "9123456789012345678", "should_not_tweet": False, "title": "Chat test"}], "X goes live once, with the title, after it has the video")
+    check([c["body"] for c in calls if c["path"].endswith("/state")] == [{"state": "END"}], "and its broadcast ends with the app")
+    check(any(c["body"].get("grant_type") == "refresh_token" and c["path"] == "x-api/oauth2/token" for c in calls), "an expired X token is renewed")
     print("CHAT OK" if ok else "CHAT FAIL")
     sys.exit(0 if ok else 1)
 

@@ -1,15 +1,18 @@
-//! Signing in to YouTube and Twitch, so Rec can fetch stream keys, set the
+//! Signing in to YouTube, Twitch and X, so Rec can fetch stream keys, set the
 //! title and show the chat. Tokens live in the Keychain and are renewed as
 //! they expire.
 //!
 //! Each platform wants an app registered with it. A build can carry the
 //! registrations (`REC_TWITCH_CLIENT_ID`, `REC_GOOGLE_CLIENT_ID` and
-//! `REC_GOOGLE_CLIENT_SECRET` at compile time). Without them, or to use your
+//! `REC_GOOGLE_CLIENT_SECRET` at compile time). X charges an app's owner for
+//! its calls, so everyone brings their own there. Without them, or to use your
 //! own, they are entered in the settings window and kept in the Keychain.
 
 pub mod http;
+mod loopback;
 pub mod quota;
 pub mod twitch;
+pub mod x;
 pub mod youtube;
 
 use std::sync::{Arc, Mutex};
@@ -22,14 +25,18 @@ use serde_json::Value;
 use crate::live::keychain;
 use http::Response;
 
+/// How many services there are.
+pub const COUNT: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Service {
     YouTube,
     Twitch,
+    X,
 }
 
 impl Service {
-    pub const ALL: [Service; 2] = [Service::YouTube, Service::Twitch];
+    pub const ALL: [Service; COUNT] = [Service::YouTube, Service::Twitch, Service::X];
 
     /// The service of a stream destination (`live::SERVICES`).
     pub fn of(dest: &str) -> Option<Service> {
@@ -40,6 +47,7 @@ impl Service {
         match self {
             Service::YouTube => "youtube",
             Service::Twitch => "twitch",
+            Service::X => "x",
         }
     }
 
@@ -47,6 +55,7 @@ impl Service {
         match self {
             Service::YouTube => "YouTube",
             Service::Twitch => "Twitch",
+            Service::X => "X",
         }
     }
 
@@ -56,12 +65,15 @@ impl Service {
 }
 
 /// An app registration. Google's desktop apps have a "secret" that isn't
-/// one; Twitch's public ones have none.
+/// one; Twitch's public ones and X's native ones have none.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Client {
     pub id: String,
     #[serde(default)]
     pub secret: String,
+    /// X's token for the app itself, which its chat comes through.
+    #[serde(default)]
+    pub bearer: String,
 }
 
 impl Client {
@@ -69,8 +81,9 @@ impl Client {
         let (id, secret) = match s {
             Service::YouTube => (option_env!("REC_GOOGLE_CLIENT_ID"), option_env!("REC_GOOGLE_CLIENT_SECRET")),
             Service::Twitch => (option_env!("REC_TWITCH_CLIENT_ID"), None),
+            Service::X => (None, None),
         };
-        id.filter(|i| !i.is_empty()).map(|id| Client { id: id.into(), secret: secret.unwrap_or("").into() })
+        id.filter(|i| !i.is_empty()).map(|id| Client { id: id.into(), secret: secret.unwrap_or("").into(), bearer: String::new() })
     }
 
     fn load(s: Service) -> Option<Client> {
@@ -131,7 +144,7 @@ struct Slot {
 /// The signed-in accounts, shared by the UI and the threads that call APIs.
 #[derive(Clone)]
 pub struct Accounts {
-    slots: Arc<[Slot; 2]>,
+    slots: Arc<[Slot; COUNT]>,
     /// Called when something the UI shows has changed.
     changed: fn(),
 }
@@ -213,6 +226,7 @@ impl Accounts {
             let r = me.client(s).and_then(|c| match s {
                 Service::Twitch => twitch::sign_in(&me, &c, attempt, open),
                 Service::YouTube => youtube::sign_in(&me, &c, attempt, open),
+                Service::X => x::sign_in(&me, &c, attempt, open),
             });
             if !me.current(s, attempt) {
                 return;
@@ -268,9 +282,15 @@ impl Accounts {
                 let _ = match s {
                     Service::Twitch => twitch::revoke(&c, &t.access),
                     Service::YouTube => youtube::revoke(if t.refresh.is_empty() { &t.access } else { &t.refresh }),
+                    Service::X => x::revoke(&c, if t.refresh.is_empty() { &t.access } else { &t.refresh }),
                 };
             });
         }
+    }
+
+    /// The app's own token, if it was entered (X).
+    pub fn bearer(&self, s: Service) -> Option<String> {
+        Client::load(s).map(|c| c.bearer).filter(|b| !b.is_empty())
     }
 
     /// The channel's ID and name.
@@ -290,6 +310,7 @@ impl Accounts {
         let r = match s {
             Service::Twitch => twitch::refresh(&client, &t.refresh)?,
             Service::YouTube => youtube::refresh(&client, &t.refresh)?,
+            Service::X => x::refresh(&client, &t.refresh)?,
         };
         // Only a refusal ends the sign-in, not a server having trouble.
         if matches!(r.status, 400 | 401) {
@@ -352,6 +373,6 @@ mod tests {
             assert!(crate::live::SERVICES.iter().any(|(id, name, _)| *id == s.id() && *name == s.name()));
             assert_eq!(Service::of(s.id()), Some(s));
         }
-        assert_eq!(Service::of("x"), None);
+        assert_eq!(Service::of("kick"), None);
     }
 }

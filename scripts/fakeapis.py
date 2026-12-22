@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for the YouTube, Google and Twitch APIs that Rec uses, for
+"""A stand-in for the YouTube, Google, Twitch and X APIs that Rec uses, for
 self-tests without accounts. Start Rec with REC_TEST_API=http://127.0.0.1:PORT.
 
 It keeps to the rules that matter: PKCE is checked, access tokens expire,
@@ -8,9 +8,9 @@ its video would have, YouTube's chat stream ends every few seconds and goes
 on from the page token, and Twitch's chat needs a subscription within 10 s.
 
 Every call is a line of JSON in LOG. Drive it with POST /control:
-  {"chat": "twitch"|"youtube", "user": "ann", "text": "hi", "id": "m1"}
-  {"delete": "twitch"|"youtube", "id": "m1"}
-  {"drop": true}          close Twitch's chat connection
+  {"chat": "twitch"|"youtube"|"x", "user": "ann", "text": "hi", "id": "m1"}
+  {"delete": "twitch"|"youtube"|"x", "id": "m1"}
+  {"drop": true}          close Twitch's and X's chat connections
   {"reconnect": true}     ask Twitch's chat client to move to a new connection
   {"expire": true}        every access token stops working
   {"revoke": "twitch"|"youtube"}  the refresh token stops working too
@@ -26,7 +26,8 @@ lock = threading.RLock()
 log = open(LOG, "a", buffering=1)
 S = {
     "n": 0, "polls": 0, "challenge": {}, "expires_in": 3600,
-    "access": {"twitch": None, "youtube": None}, "refresh": {"twitch": None, "youtube": None},
+    "access": {"twitch": None, "youtube": None, "x": None}, "refresh": {"twitch": None, "youtube": None, "x": None},
+    "x_sources": {}, "x_broadcasts": {}, "x_subs": [], "x_lines": [], "x_open": 0,
     "title": {"twitch": "old title"}, "streams": [], "broadcasts": {}, "yt_chat": [], "sockets": [], "deleted": [],
 }
 
@@ -48,6 +49,10 @@ def tokens(service, rotate=True):
 
 def yt_error(status, reason, message):
     return status, {"error": {"code": status, "message": message, "errors": [{"reason": reason, "message": message}]}}
+
+
+def x_error(status, kind, detail):
+    return status, {"type": kind if kind == "about:blank" else f"https://api.x.com/2/problems/{kind}", "title": "Error", "detail": detail, "status": status}
 
 
 class Socket:
@@ -120,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         if name != "control":
             log.write(json.dumps({"t": round(time.time(), 2), "method": self.command, "path": name, "query": q, "body": body}) + "\n")
         for prefix, f in (("control", self.control), ("twitch-ws", self.websocket), ("twitch-id/", self.twitch_id),
-                          ("twitch-api/", self.twitch), ("google-", self.google), ("youtube/", self.youtube)):
+                          ("twitch-api/", self.twitch), ("google-", self.google), ("youtube/", self.youtube), ("x-auth", self.x_auth), ("x-api/", self.x)):
             if name.startswith(prefix):
                 return f(name[len(prefix):] if prefix.endswith("/") else name, q, body)
         self.answer(404, {"message": "no such path"})
@@ -146,11 +151,18 @@ class Handler(BaseHTTPRequestHandler):
                                                "publishedAt": "2026-12-21T00:00:00Z", **b.get("extra", {})},
                     "authorDetails": {"channelId": b["user"], "displayName": b["user"], "isChatOwner": "owner" in b.get("badges", []),
                                       "isChatModerator": "moderator" in b.get("badges", []), "isChatSponsor": "member" in b.get("badges", [])}})
+            elif b.get("chat") == "x":
+                S["x_lines"].append({"event_type": "broadcast.chat", "filter": {"user_id": "77"}, "tag": "rec", "payload": {
+                    "broadcast_id": "x-live-1", "message_id": b["id"], "message": b["text"], "is_subscriber": "member" in b.get("badges", []),
+                    "is_moderator": "moderator" in b.get("badges", []), "author": {"data": {"id": b["user"], "username": b["user"], "name": b["user"]}}}})
+            elif b.get("delete") == "x":
+                S["x_lines"].append({"event_type": "broadcast.chat.remove", "payload": {"broadcast_id": "x-live-1", "message_id": b["id"]}})
             elif b.get("delete") == "twitch":
                 notify("channel.chat.message_delete", {"broadcaster_user_id": "42", "message_id": b["id"], "target_user_id": "x"})
             elif b.get("delete") == "youtube":
                 S["yt_chat"].append({"id": fresh("del"), "snippet": {"type": "messageDeletedEvent", "messageDeletedDetails": {"deletedMessageId": b["id"]}}})
             elif b.get("drop"):
+                S["x_open"] += 1
                 for s in S["sockets"]:
                     s.open = False
                     try:
@@ -162,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                     if s.open:
                         s.message("session_reconnect", s.session(status="reconnecting", reconnect_url=f"ws://127.0.0.1:{PORT}/twitch-ws?moved={s.id}"))
             elif b.get("expire"):
-                S["access"] = {"twitch": "expired", "youtube": "expired"}
+                S["access"] = {"twitch": "expired", "youtube": "expired", "x": "expired"}
             elif b.get("revoke"):
                 S["access"][b["revoke"]] = S["refresh"][b["revoke"]] = "revoked"
         self.answer(200, {})
@@ -331,6 +343,123 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.1)
         chunk("]")
         self.wfile.write(b"0\r\n\r\n")
+
+
+    # ---- X
+
+    def x_auth(self, name, q, b):
+        if q.get("code_challenge_method") != "S256" or q.get("redirect_uri") != "http://127.0.0.1:43117/callback" or "offline.access" not in q["scope"]:
+            return self.answer(400, {"error": "invalid_request"})
+        S["challenge"]["x-code"] = (q["code_challenge"], q["redirect_uri"])
+        self.answer(302, None, [("Location", q["redirect_uri"] + "?" + urlencode({"state": q["state"], "code": "x-code"}))])
+
+    def x(self, name, q, b):
+        if name == "oauth2/token":
+            if b.get("grant_type") == "refresh_token":
+                if b.get("refresh_token") != S["refresh"]["x"]:
+                    return self.answer(400, {"error": "invalid_request", "error_description": "Value passed for the token was invalid."})
+                return self.answer(200, tokens("x"))
+            want, redirect = S["challenge"].pop(b.get("code"), (None, None))
+            got = base64.urlsafe_b64encode(hashlib.sha256(b.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
+            if want != got or redirect != b.get("redirect_uri"):
+                return self.answer(400, {"error": "invalid_request", "error_description": "Bad code or verifier."})
+            return self.answer(200, tokens("x"))
+        if name == "oauth2/revoke":
+            return self.answer(200, {"revoked": True})
+        # The event stream and the list of subscriptions are the app's.
+        app = self.headers.get("Authorization") == "Bearer test-bearer"
+        if name == "activity/stream":
+            return self.x_stream() if app else self.answer(*x_error(403, "about:blank", "Forbidden"))
+        if name == "activity/subscriptions" and self.command == "GET":
+            return self.answer(200, {"data": S["x_subs"]}) if app else self.answer(*x_error(403, "about:blank", "Forbidden"))
+        if not self.authorized("x"):
+            return self.answer(*x_error(401, "about:blank", "Unauthorized"))
+        if name == "users/me":
+            return self.answer(200, {"data": {"id": "77", "name": "Test", "username": "testx"}})
+        if name == "activity/subscriptions":
+            S["x_subs"].append({"subscription_id": fresh("sub"), "event_type": b["event_type"], "filter": b["filter"]})
+            return self.answer(200, {"data": {"subscription": S["x_subs"][-1]}})
+        if name == "region":
+            return self.answer(200, {"region": "us-west-2"})
+        if name == "sources":
+            if self.command == "GET":
+                return self.answer(200, {"data": [{k: v for k, v in s.items() if k != "stream_key"} for s in S["x_sources"].values()]})
+            if set(b) != {"name", "region"}:
+                return self.answer(*x_error(400, "invalid-request", "unknown field"))
+            s = {"id": "9123456789012345678", "name": b["name"], "region": b["region"], "rtmps_url": "rtmps://a.live.x.com:443/x", "stream_key": "x-key-1", "is_stream_active": False, "polls": 0}
+            S["x_sources"][s["id"]] = s
+            return self.answer(201, {"data": s})
+        if name.startswith("sources/"):
+            parts = name.split("/")
+            s = S["x_sources"].get(parts[1])
+            if not s:
+                return self.answer(*x_error(404, "resource-not-found", "no such source"))
+            if len(parts) > 2:
+                return self.answer(200, {"data": {"id": s["id"], "stream_key": s["stream_key"]}})
+            # X notices the video after a few seconds.
+            s["polls"] += 1
+            s["is_stream_active"] = s["polls"] >= 3
+            return self.answer(200, {"data": {k: v for k, v in s.items() if k != "stream_key"}})
+        if name == "broadcasts":
+            s = S["x_sources"].get(b.get("source_id"))
+            if not s:
+                return self.answer(*x_error(400, "invalid-request", "The `source_id` value is not a source id."))
+            if not s["is_stream_active"]:
+                return self.answer(*x_error(409, "conflict", "The source isn't receiving video."))
+            if not isinstance(b.get("should_not_tweet"), bool) or set(b) - {"source_id", "title", "should_not_tweet", "chat_option", "locale", "live_category_id"}:
+                return self.answer(*x_error(400, "invalid-request", "bad body"))
+            running = next((x for x in S["x_broadcasts"].values() if x["state"] == "RUNNING"), None)
+            if running:
+                return self.answer(200, {"data": running})
+            x = {"id": "x-live-1", "broadcast_id": "x-live-1", "state": "RUNNING", "title": b.get("title", ""), "total_watching": "8", "share_url": "https://x.com/i/broadcasts/x-live-1"}
+            S["x_broadcasts"][x["id"]] = x
+            return self.answer(201, {"data": x})
+        if name.startswith("broadcasts/"):
+            parts = name.split("/")
+            x = S["x_broadcasts"].get(parts[1])
+            if not x:
+                return self.answer(*x_error(404, "resource-not-found", "no such broadcast"))
+            if parts[-1] == "state":
+                if b != {"state": "END"} or x["state"] != "RUNNING":
+                    return self.answer(*x_error(400, "invalid-request", "Only END is supported."))
+                x["state"] = "ENDED"
+                return self.answer(200, {"data": {"id": x["id"], "state": "ENDED"}})
+            if parts[-1] == "chat":
+                if not 1 <= len(b.get("text", "")) <= 140:
+                    return self.answer(*x_error(400, "invalid-request", "text must be 1 to 140 characters"))
+                mid = fresh("x-sent")
+                S["x_lines"].append({"event_type": "broadcast.chat", "payload": {"broadcast_id": x["id"], "message_id": mid, "message": b["text"], "is_subscriber": False,
+                                                                                "is_moderator": False, "author": {"data": {"id": "77", "username": "testx"}}}})
+                return self.answer(200, {"data": {"timestamp": mid}})
+            if self.command == "PUT":
+                x.update(b)
+            return self.answer(200, {"data": x})
+        self.answer(*x_error(404, "resource-not-found", name))
+
+    def x_stream(self):
+        """Events one per line, an empty line now and then, until dropped."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def chunk(data):
+            self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+
+        mine, at, beat = S["x_open"], len(S["x_lines"]), time.time()
+        chunk(b"\r\n")
+        while S["x_open"] == mine:
+            for line in S["x_lines"][at:]:
+                data = json.dumps({"data": line}).encode() + b"\r\n"
+                chunk(data[:9])
+                chunk(data[9:])
+                at += 1
+            if time.time() - beat > 5:
+                chunk(b"\r\n")
+                beat = time.time()
+            time.sleep(0.05)
+        self.close_connection = True
 
 
 class Server(ThreadingHTTPServer):

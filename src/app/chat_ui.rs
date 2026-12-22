@@ -16,11 +16,12 @@ fn brand(s: Service) -> Color32 {
     match s {
         Service::YouTube => Color32::from_rgb(0xff, 0x00, 0x33),
         Service::Twitch => Color32::from_rgb(0x91, 0x46, 0xff),
+        Service::X => Color32::from_rgb(0x0f, 0x14, 0x19),
     }
 }
 
 /// A small mark for the platform a message came from: a play triangle for
-/// YouTube, a speech bubble for Twitch.
+/// YouTube, a speech bubble for Twitch, a cross for X.
 fn mark(ui: &Ui, at: Pos2, size: f32, s: Service, faded: bool) {
     let fade = |c: Color32| if faded { c.gamma_multiply(0.45) } else { c };
     let p = ui.painter();
@@ -35,10 +36,17 @@ fn mark(ui: &Ui, at: Pos2, size: f32, s: Service, faded: bool) {
         }
         Service::Twitch => {
             p.rect_filled(r, CornerRadius::same((size * 0.22) as u8), fade(brand(s)));
-            for x in [0.42, 0.66] {
+            for x in [0.32, 0.57] {
                 let bar = Rect::from_min_size(r.min + vec2(size * x, size * 0.28), vec2(size * 0.11, size * 0.32));
                 p.rect_filled(bar, CornerRadius::ZERO, fade(Color32::WHITE));
             }
+        }
+        Service::X => {
+            p.rect(r, CornerRadius::same((size * 0.22) as u8), fade(brand(s)), Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Inside);
+            let q = r.shrink(size * 0.29);
+            let line = Stroke::new(size * 0.11, fade(Color32::WHITE));
+            p.line_segment([q.left_top(), q.right_bottom()], line);
+            p.line_segment([q.right_top(), q.left_bottom()], line);
         }
     }
 }
@@ -177,10 +185,15 @@ pub fn window(ui: &mut Ui, st: &mut State) {
 fn connection(ui: &mut Ui, st: &mut State, service: Service, status: &Status) {
     let p = theme::pal(ui);
     let signed_in = st.accounts.signed_in(service);
+    // Only YouTube and Twitch are worth a line to everyone.
+    if service == Service::X && !signed_in {
+        return;
+    }
     let (text, color) = match status {
         Status::On => return,
         _ if !signed_in => (format!("Not signed in to {}", service.name()), p.secondary),
         Status::Off | Status::Connecting => (format!("Connecting to {}…", service.name()), p.secondary),
+        Status::Setup(what) => (what.clone(), p.secondary),
         Status::NoStream => (format!("{} chat starts when you go live", service.name()), p.secondary),
         Status::Down(why) => (format!("{} chat is down, trying again. {why}", service.name()), Color32::from_rgb(0xff, 0x95, 0x00)),
     };
@@ -219,16 +232,19 @@ fn reply(ui: &mut Ui, st: &mut State, s: &mut crate::settings::Settings, error: 
         });
     }
     let on: Vec<Service> = Service::ALL.into_iter().filter(|x| st.accounts.signed_in(*x)).collect();
-    let both = on.len() == 2;
+    let several = on.len() > 1;
+    // One that was picked may be signed out now.
+    let to = if on.iter().any(|x| s.chat_to == To::only(*x)) { s.chat_to } else { To::All };
     ui.horizontal(|ui| {
-        if both {
+        if several {
             let label = |t: To| match t {
-                To::Both => "Both",
+                To::All => "All",
                 To::YouTube => "YouTube",
                 To::Twitch => "Twitch",
+                To::X => "X",
             };
-            egui::ComboBox::from_id_salt("chat-to").width(84.0).icon(super::widgets::popup_chevrons).selected_text(label(s.chat_to)).show_ui(ui, |ui| {
-                for t in [To::Both, To::YouTube, To::Twitch] {
+            egui::ComboBox::from_id_salt("chat-to").width(84.0).icon(super::widgets::popup_chevrons).selected_text(label(to)).show_ui(ui, |ui| {
+                for t in std::iter::once(To::All).chain(on.iter().map(|x| To::only(*x))) {
                     ui.selectable_value(&mut s.chat_to, t, label(t));
                 }
             });
@@ -246,7 +262,6 @@ fn reply(ui: &mut Ui, st: &mut State, s: &mut crate::settings::Settings, error: 
         let send = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let text = st.chat_text.trim().to_string();
         if send && !text.is_empty() {
-            let to = if both { s.chat_to } else { To::Both };
             st.say(to, text);
             st.chat_text.clear();
         }
@@ -254,7 +269,7 @@ fn reply(ui: &mut Ui, st: &mut State, s: &mut crate::settings::Settings, error: 
             r.request_focus();
         }
     });
-    if !both && !on.is_empty() {
+    if !several && !on.is_empty() {
         ui.label(RichText::new(format!("Goes to {}", on[0].name())).size(SECONDARY).color(p.tertiary));
     }
 }

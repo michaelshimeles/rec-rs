@@ -173,6 +173,35 @@ pub struct Stream {
     pub broadcast: Option<crate::accounts::youtube::Broadcast>,
     /// People watching, for signed-in accounts.
     pub viewers: Option<u64>,
+    /// With an X account: the source, and the broadcast once it is on.
+    x_source: Option<String>,
+    pub x_broadcast: Option<String>,
+    x_asked: bool,
+    /// Set when this stream ends.
+    stopped: Arc<AtomicBool>,
+}
+
+impl Stream {
+    fn new(id: u64, r: golive::Ready) -> Stream {
+        Stream {
+            id,
+            dest: r.dest,
+            url: r.url,
+            status: None,
+            was_live: false,
+            broadcast: r.broadcast,
+            viewers: None,
+            x_source: r.x_source,
+            x_broadcast: None,
+            x_asked: false,
+            stopped: Arc::default(),
+        }
+    }
+
+    /// X has the video, and its broadcast is still being started.
+    pub fn starting_on_x(&self) -> bool {
+        self.x_source.is_some() && self.x_broadcast.is_none()
+    }
 }
 
 /// Everything the UI shows and edits.
@@ -251,7 +280,7 @@ pub struct State {
     pub chat: crate::chat::Chat,
     pub chat_text: String,
     /// App registrations being typed in the settings.
-    pub client_inputs: [crate::accounts::Client; 2],
+    pub client_inputs: [crate::accounts::Client; crate::accounts::COUNT],
     /// The service whose app registration is being replaced.
     pub client_edit: Option<crate::accounts::Service>,
     /// Stream keys being typed, by destination URL; moved to the Keychain
@@ -352,14 +381,17 @@ impl State {
         (self.streaming() || self.recording.is_some()) && self.settings.mic_enabled && self.settings.mic_muted && self.cover.is_none()
     }
 
-    /// The chat of the YouTube broadcast Rec made.
-    fn broadcast_chat(&self) -> Option<String> {
-        self.streams.iter().filter_map(|s| s.broadcast.as_ref()).find_map(|b| b.chat.clone())
+    /// The broadcasts Rec made, for their chats.
+    fn broadcasts(&self) -> crate::chat::Broadcasts {
+        crate::chat::Broadcasts {
+            youtube: self.streams.iter().filter_map(|s| s.broadcast.as_ref()).find_map(|b| b.chat.clone()),
+            x: self.streams.iter().find_map(|s| s.x_broadcast.clone()),
+        }
     }
 
     /// Send a chat message.
     pub fn say(&self, to: crate::chat::To, text: String) {
-        self.chat.say(&self.accounts, to, self.broadcast_chat(), text);
+        self.chat.say(&self.accounts, to, self.broadcasts(), text);
     }
 
     pub fn streaming(&self) -> bool {
@@ -844,8 +876,8 @@ impl App {
 
     /// Run the chats while their window is open, and keep it in its place.
     fn sync_chat(&mut self) {
-        let chat = self.st.broadcast_chat();
-        self.st.chat.sync(&self.st.accounts, self.chat_win.is_some(), chat.as_deref());
+        let live = self.st.broadcasts();
+        self.st.chat.sync(&self.st.accounts, self.chat_win.is_some(), &live);
         if let Some(w) = &self.chat_win
             && self.chat_floats != self.st.settings.chat_on_top
         {
@@ -1061,10 +1093,17 @@ impl App {
 
     /// Ask the signed-in platforms how many people watch, twice a minute.
     fn sync_viewers(&mut self) {
-        use crate::accounts::{Service, twitch, youtube};
+        use crate::accounts::{Service, twitch, x, youtube};
         if !self.st.streaming() {
             self.viewers_at = None;
             return;
+        }
+        // X's broadcast starts once it has our video.
+        for s in self.st.streams.iter_mut().filter(|s| s.was_live && !s.x_asked) {
+            s.x_asked = true;
+            if let Some(source) = s.x_source.clone() {
+                golive::start_x(&self.st.accounts, s.id, source, self.st.title_sent.clone(), self.st.settings.x_post, s.stopped.clone());
+            }
         }
         if self.viewers_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
             return;
@@ -1072,11 +1111,13 @@ impl App {
         self.viewers_at = Some(Instant::now());
         for s in self.st.streams.iter().filter(|s| s.was_live) {
             let Some(service) = Service::of(&s.dest.dest).filter(|x| self.st.accounts.signed_in(*x)) else { continue };
-            let (a, id, broadcast) = (self.st.accounts.clone(), s.id, s.broadcast.as_ref().map(|b| b.id.clone()));
+            let broadcast = s.broadcast.as_ref().map(|b| b.id.clone()).or_else(|| s.x_broadcast.clone());
+            let (a, id) = (self.st.accounts.clone(), s.id);
             std::thread::spawn(move || {
                 let n = match (service, broadcast) {
                     (Service::Twitch, _) => twitch::viewers(&a),
                     (Service::YouTube, Some(b)) => youtube::viewers(&a, &b),
+                    (Service::X, Some(b)) => x::viewers(&a, &b),
                     _ => return,
                 };
                 if let Ok(n) = n {
@@ -1256,9 +1297,13 @@ impl App {
 
     /// Stop one stream, and end its YouTube broadcast.
     fn end_stream(&mut self, s: Stream) {
+        s.stopped.store(true, Ordering::SeqCst);
         self.st.live.remove_output(s.id);
         if let Some(b) = s.broadcast {
             golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
+        }
+        if let Some(b) = s.x_broadcast {
+            golive::end_x(&self.st.accounts, b);
         }
     }
 
@@ -1280,10 +1325,7 @@ impl App {
         });
         match started {
             Ok((ids, ready)) => {
-                self.st.streams.extend(
-                    std::iter::zip(ids, ready)
-                        .map(|(id, r)| Stream { id, dest: r.dest, url: r.url, status: None, was_live: false, broadcast: r.broadcast, viewers: None }),
-                );
+                self.st.streams.extend(std::iter::zip(ids, ready).map(|(id, r)| Stream::new(id, r)));
                 if let Some(b) = self.st.streams.iter().find_map(|s| s.broadcast.as_ref()) {
                     self.st.settings.open_broadcast = Some(b.id.clone());
                     let _ = self.st.settings.save();
@@ -1321,6 +1363,11 @@ impl App {
                         s.viewers = n;
                     }
                 }
+                golive::Note::XLive(id, b) => match self.st.streams.iter_mut().find(|s| s.id == id) {
+                    Some(s) => s.x_broadcast = Some(b),
+                    // Stopped just now.
+                    None => golive::end_x(&self.st.accounts, b),
+                },
                 golive::Note::BroadcastOver(id) => {
                     if self.st.settings.open_broadcast.as_deref() == Some(id.as_str()) {
                         self.st.settings.open_broadcast = None;
@@ -1336,7 +1383,8 @@ impl App {
         let on = |s: crate::accounts::Service| self.st.streams.iter().find(|x| x.dest.dest == s.id()).filter(|_| self.st.accounts.signed_in(s));
         let twitch = on(crate::accounts::Service::Twitch).is_some();
         let youtube = on(crate::accounts::Service::YouTube).and_then(|s| s.broadcast.as_ref()).map(|b| b.id.clone());
-        golive::set_title(&self.st.accounts, title.clone(), twitch, youtube);
+        let x = self.st.streams.iter().find_map(|s| s.x_broadcast.clone());
+        golive::set_title(&self.st.accounts, title.clone(), twitch, youtube, x);
         self.st.title_sent = title;
     }
 
@@ -1521,6 +1569,10 @@ impl App {
         // End the broadcast now; it doesn't end by itself. If YouTube takes
         // too long, the next Go Live goes on in it.
         for s in std::mem::take(&mut self.st.streams) {
+            s.stopped.store(true, Ordering::SeqCst);
+            if let Some(b) = &s.x_broadcast {
+                let _ = crate::accounts::x::end(&self.st.accounts, b);
+            }
             if let Some(b) = s.broadcast {
                 let h = golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
                 let end = Instant::now() + Duration::from_secs(5);
@@ -2200,7 +2252,7 @@ impl SelfTest {
             match self.step {
                 0 if t > 1.0 => {
                     for s in Service::ALL {
-                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into() })).unwrap();
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into(), bearer: "test-bearer".into() })).unwrap();
                         app.st.accounts.sign_in(s, macos::open_url);
                     }
                     self.step = 1;
@@ -2212,7 +2264,7 @@ impl SelfTest {
                     push(Cmd::ToggleStream);
                     self.step = 2;
                 }
-                2 if live == 2 || t > 25.0 => {
+                2 if (live == app.st.streams.len() && live > 0 && app.st.streams.iter().all(|s| !s.starting_on_x())) || t > 30.0 => {
                     println!("selftest: live on {live} of {} error={:?}", app.st.streams.len(), app.st.error);
                     println!("selftest: broadcast={:?}", app.st.settings.open_broadcast);
                     app.st.settings.stream_title = "Second title".into();
@@ -2251,7 +2303,7 @@ impl SelfTest {
                 0 if t > 1.0 => {
                     push(Cmd::ShowChat);
                     for s in Service::ALL {
-                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into() })).unwrap();
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into(), bearer: "test-bearer".into() })).unwrap();
                         app.st.accounts.sign_in(s, macos::open_url);
                     }
                     self.step = 1;
@@ -2260,12 +2312,12 @@ impl SelfTest {
                     push(Cmd::ToggleStream);
                     self.step = 2;
                 }
-                2 if app.st.chat.view(|l| l.status.iter().all(|s| *s == crate::chat::Status::On)) => {
+                2 if app.st.chat.view(|l| l.status.iter().all(|s| *s == crate::chat::Status::On)) && app.st.streams.iter().all(|s| !s.starting_on_x()) => {
                     println!("selftest: chat on at {t:.1}");
                     self.step = 3;
                 }
                 3 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "say it")) => {
-                    app.st.say(crate::chat::To::Both, "hello from Rec".into());
+                    app.st.say(crate::chat::To::All, "hello from Rec".into());
                     self.step = 4;
                 }
                 4 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "goodbye")) => {

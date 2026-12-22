@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::{Backoff, Badge, Kind, Message, Nudge, Sink, Status};
+use super::{Backoff, Badge, Kind, Message, Nudge, Objects, Sink, Status};
 use crate::accounts::{Accounts, Service, http, quota, youtube as api};
 
 const ME: Service = Service::YouTube;
@@ -108,47 +108,6 @@ fn connection(a: &Accounts, sink: &Sink, stop: &AtomicBool, chat: &str, page: &m
         }
     }
     Ok(end)
-}
-
-/// Cuts a JSON array that arrives in pieces into its objects.
-#[derive(Default)]
-struct Objects {
-    buf: Vec<u8>,
-    depth: usize,
-    text: bool,
-    escaped: bool,
-}
-
-impl Objects {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        let mut out = vec![];
-        for &b in bytes {
-            // Between objects: the array's own brackets, commas and spaces.
-            if self.depth == 0 && b != b'{' {
-                continue;
-            }
-            self.buf.push(b);
-            if self.text {
-                match b {
-                    _ if self.escaped => self.escaped = false,
-                    b'\\' => self.escaped = true,
-                    b'"' => self.text = false,
-                    _ => {}
-                }
-                continue;
-            }
-            match b {
-                b'"' => self.text = true,
-                b'{' => self.depth += 1,
-                b'}' => self.depth -= 1,
-                _ => {}
-            }
-            if self.depth == 0 {
-                out.push(String::from_utf8_lossy(&std::mem::take(&mut self.buf)).into_owned());
-            }
-        }
-        out
-    }
 }
 
 /// Handle one chat item. Returns true when it says that the chat is over.

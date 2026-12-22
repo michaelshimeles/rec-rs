@@ -55,7 +55,12 @@ Work from top to bottom. Each part ships as its own PR.
 - [x] Turn one destination on or off without stopping the others.
 - [x] Give each platform its own quality, so Twitch doesn't lower YouTube's.
 
+## 6. X with one click
+
+- [x] Sign in to X, start and end the broadcast with Go Live and Stop Streaming, set the title.
+- [x] Viewer count and chat from X, with replies.
+- [ ] Try it with a real X developer app. X may have to approve the app for its Livestream API.
+
 ## Later
 
-- [ ] X chat and one-click Go Live on X, once X's API access is confirmed.
 - [ ] Kick chat. It needs a small server, because Kick only sends chat to a public web address.
