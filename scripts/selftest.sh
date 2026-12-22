@@ -261,6 +261,17 @@ if command -v mediamtx >/dev/null; then
 else
   echo "SKIP  app-chat  (install mediamtx)"; skip=$((skip+1))
 fi
+# A whole stream: two platforms at their own quality, cards, a camera that
+# joins the recording, and one platform turned off and on.
+if command -v mediamtx >/dev/null; then
+  if scripts/golivecheck.py "$REC" "$OUT/golive" >"$OUT/golive.check" 2>&1; then
+    echo "PASS  app-golive  ($(grep -c '^ok' "$OUT/golive.check") checks)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-golive  (see $OUT/golive.check, $OUT/golive/app.log)"; fail=$((fail+1))
+  fi
+else
+  echo "SKIP  app-golive  (install mediamtx)"; skip=$((skip+1))
+fi
 # Quit like the Dock does (-[NSApp terminate:]) mid-recording: the app must
 # finalize the file first. Screen only, no mic or camera.
 if [ "${1:-}" != "--no-screen" ] && has "screen recording"; then

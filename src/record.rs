@@ -157,10 +157,12 @@ pub struct Options {
     pub write: bool,
     /// Start a new file every this many seconds of output.
     pub split: Option<f64>,
+    /// A card that covers the picture from the first frame.
+    pub card: Option<crate::card::Card>,
     /// Shared live encode for the replay buffer and streams.
     pub live: Option<Arc<crate::live::Live>>,
-    /// Stream destinations (URL, key) to start with the session.
-    pub streams: Vec<(String, String)>,
+    /// Stream destinations (URL, key, encode) to start with the session.
+    pub streams: Vec<(String, String, crate::live::LiveConfig)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -246,6 +248,12 @@ impl Options {
     }
 }
 
+/// A camera started for a session that is already running.
+pub enum LateCamera {
+    Real(Camera),
+    Test(TestCamera),
+}
+
 /// How often the disk watch looks.
 const DISK_EVERY: Duration = Duration::from_secs(1);
 
@@ -314,6 +322,7 @@ impl Session {
             sink.fill_window_corners();
         }
         sink.limit_secs(o.duration);
+        sink.set_card(o.card.clone());
         let outputs = if write { crate::separate::outputs(&o.output, o.files) } else { vec![] };
         if let Some(secs) = o.split.filter(|_| write) {
             sink.split_every(secs, &o.output, &spec, o.audio_layout);
@@ -601,6 +610,42 @@ impl Session {
         t
     }
 
+    /// Cover the picture with a card, or uncover it, in the file, the
+    /// preview and the streams. The mic is silent under a card.
+    pub fn set_card(&self, card: Option<crate::card::Card>) {
+        self.shared.with(|s| s.set_card(card));
+    }
+
+    /// Whether a camera scene needs `start_camera` first.
+    pub fn has_camera(&self) -> bool {
+        self.cam.is_some() || self.test_cam.is_some()
+    }
+
+    /// Start a camera for this session, which began without one. It takes a
+    /// second, so call it off the main thread, then `attach_camera`.
+    pub fn camera_starter(&self, sel: Option<String>, res: camera::CamResolution, test: bool) -> impl FnOnce() -> Result<LateCamera> + Send + use<> {
+        let shared = self.shared.clone();
+        move || {
+            Ok(if test {
+                LateCamera::Test(TestCamera::start(false, res, shared))
+            } else {
+                LateCamera::Real(Camera::start(sel.as_deref(), res, shared)?)
+            })
+        }
+    }
+
+    /// Show the started camera: `scene` can switch live from now on.
+    pub fn attach_camera(&mut self, cam: LateCamera, scene: Scene, pip: PipSpec, adjust: &crate::look::Adjust) {
+        match cam {
+            LateCamera::Real(c) => self.cam = Some(c),
+            LateCamera::Test(c) => self.test_cam = Some(c),
+        }
+        self.shared.with(|s| {
+            s.add_compositor(pip, adjust);
+            s.set_scene(scene);
+        });
+    }
+
     /// Move or restyle the camera overlay live; also applies to the file.
     pub fn set_pip(&self, pip: PipSpec) {
         self.shared.with(|s| s.set_pip(pip));
@@ -746,9 +791,9 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
     let _ = std::fs::write(&pidfile, pidfile_text(&crate::separate::outputs(&o.output, o.files)));
     let mut stream_ids = vec![];
     if let Some(l) = &o.live {
-        for (url, key) in &o.streams {
+        for (url, key, cfg) in &o.streams {
             match crate::live::start_output(url, key) {
-                Ok(out) => stream_ids.push(l.add_output(out)),
+                Ok(out) => stream_ids.push(l.add_output(out, cfg.clone())),
                 Err(e) => {
                     let _ = std::fs::remove_file(&pidfile);
                     return Err(e);
@@ -873,6 +918,7 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
         for id in stream_ids {
             l.remove_output(id);
         }
+        l.stop_all();
     }
     for h in saves {
         match h.join() {

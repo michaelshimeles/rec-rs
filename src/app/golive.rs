@@ -97,7 +97,7 @@ fn one(d: &StreamDest, req: &Request, a: &Accounts) -> Result<Ready> {
     })
 }
 
-fn discard(a: &Accounts, ready: impl IntoIterator<Item = Ready>) {
+pub fn discard(a: &Accounts, ready: impl IntoIterator<Item = Ready>) {
     for b in ready.into_iter().filter_map(|r| r.broadcast).filter(|b| !b.resumed) {
         let _ = youtube::discard(a, &b.id);
     }
@@ -107,6 +107,8 @@ fn discard(a: &Accounts, ready: impl IntoIterator<Item = Ready>) {
 pub enum Note {
     Error(String),
     Notice(String),
+    /// People watching the stream with this output ID.
+    Viewers(u64, Option<u64>),
     /// This YouTube broadcast has been ended (or removed).
     BroadcastOver(String),
 }

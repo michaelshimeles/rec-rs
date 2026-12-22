@@ -50,6 +50,12 @@ pub enum Cmd {
     OpenFolder,
     SaveReplay,
     ToggleStream,
+    /// Put up a card, or take it down.
+    Cover(Option<Cover>),
+    /// ⇧⌘B: "Be right back", or back.
+    ToggleBack,
+    /// Destinations were turned on or off while live.
+    SyncStreams,
     /// Send the new title to everything that is live.
     UpdateTitle,
     /// Start Sparkle, queued at launch so it doesn't hold up the first frame.
@@ -61,6 +67,17 @@ pub enum Cmd {
 /// Hotkey registration IDs.
 const HOTKEY_RECORD: u32 = 1;
 const HOTKEY_REPLAY: u32 = 2;
+const HOTKEY_BACK: u32 = 3;
+
+/// The cards that can cover the picture (see `card`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    /// "Starting soon", counting down to this host time in milliseconds
+    /// (0 = no countdown).
+    Soon(u64),
+    /// "Be right back".
+    Back,
+}
 
 static QUEUE: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
 static PROXY: OnceLock<Mutex<EventLoopProxy<()>>> = OnceLock::new();
@@ -154,6 +171,8 @@ pub struct Stream {
     pub was_live: bool,
     /// The YouTube broadcast Rec made for it.
     pub broadcast: Option<crate::accounts::youtube::Broadcast>,
+    /// People watching, for signed-in accounts.
+    pub viewers: Option<u64>,
 }
 
 /// Everything the UI shows and edits.
@@ -221,6 +240,13 @@ pub struct State {
     pub title_sent: String,
     /// The YouTube and Twitch sign-ins.
     pub accounts: crate::accounts::Accounts,
+    /// The card on screen, and what was last sent to the session.
+    pub cover: Option<Cover>,
+    card_applied: Option<Option<crate::card::Card>>,
+    /// ⇧⌘B is registered (it is only held while streaming).
+    pub back_hotkey: Option<bool>,
+    /// The muted mic has been hearing someone talk for this long.
+    muted_talk: f32,
     /// The platforms' chats, and the reply being typed.
     pub chat: crate::chat::Chat,
     pub chat_text: String,
@@ -259,6 +285,13 @@ impl State {
         *self.key_saved.entry(url.to_string()).or_insert_with(|| crate::live::keychain::get(url).is_some())
     }
 
+    /// Whether a destination can start: its account is signed in, or its key
+    /// is saved (a WHIP server may need none).
+    pub fn can_stream_to(&mut self, d: &crate::settings::StreamDest) -> bool {
+        let account = crate::accounts::Service::of(&d.dest).is_some_and(|s| self.accounts.signed_in(s));
+        account || d.url().starts_with("http") || std::env::var_os("REC_STREAM_KEY").is_some() || self.has_stream_key(&d.url())
+    }
+
     /// Store the key typed for `url` in the Keychain and forget it.
     pub fn save_stream_key(&mut self, url: &str) {
         let key = self.key_inputs.remove(url).unwrap_or_default();
@@ -277,6 +310,46 @@ impl State {
     pub fn delete_stream_key(&mut self, url: &str) {
         let _ = crate::live::keychain::delete(url);
         self.key_saved.insert(url.to_string(), false);
+    }
+
+    /// "Starting soon", counting down from now.
+    pub fn soon(&self) -> Cover {
+        let min = self.settings.soon_minutes as f64;
+        Cover::Soon(if min > 0.0 { ((crate::util::secs(crate::util::host_now()) + min * 60.0) * 1000.0) as u64 } else { 0 })
+    }
+
+    /// The card to show, with the words from the settings.
+    pub fn card(&self) -> Option<crate::card::Card> {
+        let s = &self.settings;
+        Some(match self.cover? {
+            Cover::Soon(until) => {
+                crate::card::Card { title: s.soon_title.clone(), line: String::new(), until: (until > 0).then_some(until as f64 / 1000.0) }
+            }
+            Cover::Back => crate::card::Card { title: s.back_title.clone(), line: s.back_line.clone(), until: None },
+        })
+    }
+
+    /// Send the card to the running session if it changed.
+    fn apply_card(&mut self) {
+        let card = self.card();
+        let Some(sess) = self.recording.as_ref().or(self.preview.as_ref()) else {
+            self.card_applied = None;
+            return;
+        };
+        if self.card_applied.as_ref() != Some(&card) {
+            sess.set_card(card.clone());
+            self.card_applied = Some(card);
+        }
+    }
+
+    /// Everyone watching the streams that say, if any do.
+    pub fn viewers(&self) -> Option<u64> {
+        self.streams.iter().filter_map(|s| s.viewers).reduce(|a, b| a + b)
+    }
+
+    /// The mic is on in the settings but muted while people could hear it.
+    pub fn muted_live(&self) -> bool {
+        (self.streaming() || self.recording.is_some()) && self.settings.mic_enabled && self.settings.mic_muted && self.cover.is_none()
     }
 
     /// The chat of the YouTube broadcast Rec made.
@@ -380,11 +453,22 @@ impl State {
         }
     }
 
-    /// Whether the running session can switch to `scene` live.
+    /// Whether the recording can switch to `scene` at once. A camera scene in
+    /// a recording that began without a camera starts it first (`add_camera`).
     pub fn can_switch_live(&self, scene: Scene) -> bool {
-        let cam_running = self.recording.as_ref().is_some_and(|s| s.camera_name().is_some());
-        !scene.uses_cam() || cam_running
+        !scene.uses_cam() || self.recording.as_ref().is_some_and(|s| s.has_camera())
     }
+}
+
+/// Follow someone talking into a muted mic: the seconds so far (negative
+/// once told) with `dt` more at `db`, and whether to tell them now. Speech is
+/// about -30 dB; a cough or a door doesn't last long enough.
+fn muted_talk(so_far: f32, db: f32, dt: f32) -> (f32, bool) {
+    if so_far < 0.0 {
+        return (so_far, false);
+    }
+    let t = if db > -38.0 { so_far + dt } else { (so_far - dt * 0.5).max(0.0) };
+    if t > 2.5 { (-1.0, true) } else { (t, false) }
 }
 
 /// `text` with its first letter in upper case.
@@ -443,6 +527,9 @@ struct App {
     outages: alerts::Outages,
     disk_at: Option<Instant>,
     shot: Option<shot::Shot>,
+    /// A camera starting for the recording that is running.
+    late_camera: Option<std::sync::mpsc::Receiver<Result<record::LateCamera>>>,
+    viewers_at: Option<Instant>,
     preparing: Option<golive::Preparing>,
 }
 
@@ -539,6 +626,10 @@ impl App {
             going_live: false,
             title_sent: String::new(),
             accounts: crate::accounts::Accounts::new(wake),
+            cover: None,
+            card_applied: None,
+            back_hotkey: None,
+            muted_talk: 0.0,
             chat: crate::chat::Chat::new(wake),
             chat_text: String::new(),
             client_inputs: Default::default(),
@@ -588,6 +679,8 @@ impl App {
             outages: Default::default(),
             disk_at: None,
             shot: shot::Shot::from_env(),
+            late_camera: None,
+            viewers_at: None,
             preparing: None,
         }
     }
@@ -801,6 +894,8 @@ impl App {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (mut o, t) = crate::prepare(crate::parse_record_args(&refs)?)?;
         o.live = Some(self.st.live.clone());
+        // Covered from the first frame, not after a glimpse of the screen.
+        o.card = self.st.card();
         // With the mutes, which the CLI doesn't take.
         o.volumes = settings.volumes();
         // Fallbacks never block: say so once.
@@ -927,6 +1022,108 @@ impl App {
         self.outages.retain(|k| (k == "screen" && busy) || streams.iter().any(|s| s.url == k));
     }
 
+    /// Start the camera for a recording that began without one, once the
+    /// person picks a camera scene.
+    fn sync_late_camera(&mut self) {
+        let scene = self.st.settings.scene;
+        let Some(sess) = self.st.recording.as_mut() else {
+            self.late_camera = None;
+            return;
+        };
+        match self.late_camera.as_ref().map(|rx| rx.try_recv()) {
+            None if scene.uses_cam() && !sess.has_camera() => {
+                let s = &self.st.settings;
+                let test = std::env::var_os("REC_TEST_CAMERA").is_some();
+                let start = sess.camera_starter(s.camera.clone(), s.camera_resolution, test);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(objc2::rc::autoreleasepool(|_| start()));
+                    wake();
+                });
+                self.late_camera = Some(rx);
+                self.st.notice = Some(("Starting the camera…".into(), Instant::now()));
+            }
+            Some(Ok(Ok(cam))) => {
+                self.late_camera = None;
+                sess.attach_camera(cam, scene, self.st.settings.pip_spec(), &Default::default());
+                // The overlay and the camera's saved look follow next.
+                self.st.pip_applied = None;
+                self.st.adjust_applied = None;
+            }
+            Some(Ok(Err(e))) => {
+                self.late_camera = None;
+                self.st.settings.scene = Scene::Screen;
+                self.st.error = Some(format!("Could not start the camera: {e:#}"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask the signed-in platforms how many people watch, twice a minute.
+    fn sync_viewers(&mut self) {
+        use crate::accounts::{Service, twitch, youtube};
+        if !self.st.streaming() {
+            self.viewers_at = None;
+            return;
+        }
+        if self.viewers_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.viewers_at = Some(Instant::now());
+        for s in self.st.streams.iter().filter(|s| s.was_live) {
+            let Some(service) = Service::of(&s.dest.dest).filter(|x| self.st.accounts.signed_in(*x)) else { continue };
+            let (a, id, broadcast) = (self.st.accounts.clone(), s.id, s.broadcast.as_ref().map(|b| b.id.clone()));
+            std::thread::spawn(move || {
+                let n = match (service, broadcast) {
+                    (Service::Twitch, _) => twitch::viewers(&a),
+                    (Service::YouTube, Some(b)) => youtube::viewers(&a, &b),
+                    _ => return,
+                };
+                if let Ok(n) = n {
+                    golive::post(golive::Note::Viewers(id, n));
+                }
+            });
+        }
+        // The first look comes too early for some: look again soon.
+        if self.st.streams.iter().all(|s| s.viewers.is_none()) {
+            self.viewers_at = Some(Instant::now() - Duration::from_secs(20));
+        }
+    }
+
+    /// Say it once when someone talks into a muted mic while live.
+    fn warn_muted(&mut self, dt: f32) {
+        if !self.st.muted_live() {
+            self.st.muted_talk = 0.0;
+            return;
+        }
+        // The meter shows a muted mic's level.
+        let (talk, tell) = muted_talk(self.st.muted_talk, self.st.meters[1].db, dt);
+        self.st.muted_talk = talk;
+        if tell {
+            alerts::send("You're muted", "Rec hears you talking, but your mic is muted in the recording and the stream.");
+        }
+    }
+
+    fn cover(&mut self, c: Option<Cover>) {
+        self.st.cover = c;
+        self.st.apply_card();
+    }
+
+    /// Hold ⇧⌘B while streaming.
+    fn sync_back_hotkey(&mut self) {
+        match (self.st.streaming(), self.st.back_hotkey.is_some()) {
+            (true, false) => {
+                let r = crate::hotkey::register(HOTKEY_BACK, crate::hotkey::KEY_B, crate::hotkey::CMD | crate::hotkey::SHIFT, || push(Cmd::ToggleBack));
+                self.st.back_hotkey = Some(r.is_ok());
+            }
+            (false, true) => {
+                crate::hotkey::unregister(HOTKEY_BACK);
+                self.st.back_hotkey = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Whether the live encode needs a capture session (replay or stream).
     fn live_wanted(&self) -> bool {
         self.st.settings.replay_enabled || self.st.streaming()
@@ -936,7 +1133,9 @@ impl App {
     /// replay buffer is on (it is "Save As" in most apps otherwise).
     fn sync_live(&mut self) {
         let cfg = self.st.settings.live_config();
-        if self.st.live.config() != cfg {
+        // Not under a running stream: turning a destination on or off must
+        // not restart the others' encode.
+        if self.st.live.config() != cfg && !self.st.streaming() {
             self.st.live.set_config(cfg);
         }
         let want = self.st.settings.replay_enabled.then(|| self.st.settings.replay_secs.clamp(15, 300) as f64);
@@ -996,6 +1195,10 @@ impl App {
             if std::mem::take(&mut self.recording_the_stream) && self.st.recording.is_some() {
                 self.stop_recording();
             }
+            // Nobody is watching the card any more.
+            if self.st.recording.is_none() {
+                self.cover(None);
+            }
             return;
         }
         if let Some(p) = self.preparing.take() {
@@ -1003,13 +1206,21 @@ impl App {
             self.st.going_live = false;
             return;
         }
-        let s = &self.st.settings;
-        let dests = s.stream_targets();
+        let dests = self.st.settings.stream_targets();
         if dests.is_empty() {
             self.st.error = Some("Could not go live: turn on a destination in Stream first".into());
             return;
         }
-        self.st.title_sent = s.stream_title.trim().into();
+        self.st.title_sent = self.st.settings.stream_title.trim().into();
+        if self.st.settings.start_with_card && self.st.cover.is_none() {
+            self.cover(Some(self.st.soon()));
+        }
+        self.prepare(dests);
+    }
+
+    /// Get `dests` ready in the background; `finish_going_live` starts them.
+    fn prepare(&mut self, dests: Vec<crate::settings::StreamDest>) {
+        let s = &self.st.settings;
         let req = golive::Request {
             dests,
             title: self.st.title_sent.clone(),
@@ -1018,6 +1229,29 @@ impl App {
         };
         self.preparing = Some(golive::Preparing::start(req, self.st.accounts.clone()));
         self.st.going_live = true;
+    }
+
+    /// Destinations were turned on or off while live: stop the ones that are
+    /// off and start the ones that are on. The others go on untouched.
+    fn sync_streams(&mut self) {
+        let want = self.st.settings.stream_targets();
+        if want.is_empty() {
+            return self.toggle_stream();
+        }
+        let (keep, stop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.st.streams).into_iter().partition(|s| want.contains(&s.dest));
+        self.st.streams = keep;
+        for s in stop {
+            self.end_stream(s);
+        }
+        // One without a key waits for it (its row asks).
+        let new: Vec<_> = want.into_iter().filter(|d| !self.st.streams.iter().any(|s| s.dest == *d) && self.st.can_stream_to(d)).collect();
+        if let Some(p) = self.preparing.take() {
+            p.cancel();
+            self.st.going_live = false;
+        }
+        if !new.is_empty() {
+            self.prepare(new);
+        }
     }
 
     /// Stop one stream, and end its YouTube broadcast.
@@ -1033,23 +1267,31 @@ impl App {
         let Some(r) = self.preparing.as_ref().and_then(|p| p.poll()) else { return };
         self.preparing = None;
         self.st.going_live = false;
-        let ready = match r {
-            Ok(r) => r,
+        let first = !self.st.streaming();
+        let s = &self.st.settings;
+        let start = |r: &golive::Ready| Ok((crate::live::start_output(&r.url, &r.key)?, s.live_config_for(&r.dest)));
+        let started = r.and_then(|ready| match self.st.live.add_outputs(&ready, |r| r.dest.name(), start) {
+            Ok(ids) => Ok((ids, ready)),
             Err(e) => {
-                self.st.error = Some(format!("{e:#}"));
-                return;
+                let a = self.st.accounts.clone();
+                std::thread::spawn(move || golive::discard(&a, ready));
+                Err(e)
             }
-        };
-        match self.st.live.add_outputs(&ready, |r| r.dest.name(), |r| crate::live::start_output(&r.url, &r.key)) {
-            Ok(ids) => {
-                self.st.streams = std::iter::zip(ids, ready)
-                    .map(|(id, r)| Stream { id, dest: r.dest, url: r.url, status: None, was_live: false, broadcast: r.broadcast })
-                    .collect();
+        });
+        match started {
+            Ok((ids, ready)) => {
+                self.st.streams.extend(
+                    std::iter::zip(ids, ready)
+                        .map(|(id, r)| Stream { id, dest: r.dest, url: r.url, status: None, was_live: false, broadcast: r.broadcast, viewers: None }),
+                );
                 if let Some(b) = self.st.streams.iter().find_map(|s| s.broadcast.as_ref()) {
                     self.st.settings.open_broadcast = Some(b.id.clone());
                     let _ = self.st.settings.save();
                 }
                 self.clear_error();
+                if !first {
+                    return;
+                }
                 alerts::authorize();
                 if self.st.settings.record_streams && self.st.recording.is_none() && !self.st.finishing {
                     self.start_recording();
@@ -1057,7 +1299,14 @@ impl App {
                 }
                 self.sync_preview();
             }
-            Err(e) => self.st.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.st.error = Some(format!("{e:#}"));
+                // A switch turned on while live goes back off.
+                if !first {
+                    let live: Vec<_> = self.st.streams.iter().map(|s| s.dest.clone()).collect();
+                    self.st.settings.stream_dests.iter_mut().for_each(|d| d.enabled &= live.contains(d));
+                }
+            }
         }
     }
 
@@ -1067,6 +1316,11 @@ impl App {
             match n {
                 golive::Note::Error(e) => self.st.error = Some(e),
                 golive::Note::Notice(t) => self.st.notice = Some((t, Instant::now())),
+                golive::Note::Viewers(id, n) => {
+                    if let Some(s) = self.st.streams.iter_mut().find(|s| s.id == id) {
+                        s.viewers = n;
+                    }
+                }
                 golive::Note::BroadcastOver(id) => {
                     if self.st.settings.open_broadcast.as_deref() == Some(id.as_str()) {
                         self.st.settings.open_broadcast = None;
@@ -1298,6 +1552,9 @@ impl App {
             Cmd::OpenFolder => macos::open_folder(&self.st.settings.output_dir),
             Cmd::SaveReplay => self.save_replay(),
             Cmd::ToggleStream => self.toggle_stream(),
+            Cmd::Cover(c) => self.cover(c),
+            Cmd::ToggleBack => self.cover(if self.st.cover.is_some() { None } else { Some(Cover::Back) }),
+            Cmd::SyncStreams => self.sync_streams(),
             Cmd::UpdateTitle => self.update_title(),
             // Sparkle can't update a copy that needs moving: offer the move instead.
             Cmd::StartUpdater if install::needs_move() => {}
@@ -1427,10 +1684,15 @@ impl App {
         for (m, l) in self.st.meters.iter_mut().zip(lv) {
             m.feed(l, dt);
         }
+        self.warn_muted(dt);
         self.sync_preview();
         self.sync_chat();
         self.watch();
         self.sync_pidfile();
+        self.sync_late_camera();
+        self.sync_viewers();
+        self.sync_back_hotkey();
+        self.st.apply_card();
         self.st.apply_pip();
         self.st.apply_volumes();
         self.st.apply_hide();
@@ -2020,6 +2282,50 @@ impl SelfTest {
             }
             return;
         }
+        // REC_GUI_SELFTEST=golive: a stream the way people run one, for
+        // scripts/golivecheck.py. Go live on two platforms behind a card,
+        // record, uncover, turn on a camera the recording began without, take
+        // a break, and turn one platform off and on again. Each step prints
+        // the recording's time.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("golive") {
+            let steps: [(f64, &str); 10] =
+                [(2.0, "live"), (5.0, "record"), (9.0, "uncover"), (12.0, "camera"), (17.0, "break"), (20.0, "back"), (23.0, "off"), (28.0, "on"), (34.0, "stop recording"), (36.0, "stop")];
+            let Some(&(at, what)) = steps.get(self.step as usize) else {
+                if self.step == 10 && t > 38.0 && !app.st.finishing {
+                    println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step += 1;
+                }
+                return;
+            };
+            if t < at {
+                return;
+            }
+            self.step += 1;
+            let twitch = |app: &mut App, on: bool| {
+                app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = on);
+                push(Cmd::SyncStreams);
+            };
+            println!(
+                "selftest: {what} recorded={:.3} encodes={} streams={} viewers={:?} cover={:?}",
+                app.st.recording.as_ref().map_or(0.0, |r| r.recorded_secs()),
+                app.st.live.encodes(),
+                app.st.streams.len(),
+                app.st.viewers(),
+                app.st.cover.is_some()
+            );
+            match what {
+                "live" => push(Cmd::ToggleStream),
+                "record" | "stop recording" => push(Cmd::ToggleRecording),
+                "uncover" => push(Cmd::Cover(None)),
+                "camera" => app.st.settings.scene = Scene::ScreenCam,
+                "break" | "back" => push(Cmd::ToggleBack),
+                "off" => twitch(app, false),
+                "on" => twitch(app, true),
+                _ => push(Cmd::ToggleStream),
+            }
+            return;
+        }
         // REC_GUI_SELFTEST=separate: record about 3 s with the settings as
         // saved (the files option among them) and list the files written.
         if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("separate") {
@@ -2191,6 +2497,25 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn talking_while_muted_is_told_once() {
+        let run = |levels: &[(f32, f32)]| {
+            let (mut t, mut told) = (0.0, 0);
+            for &(db, secs) in levels {
+                for _ in 0..(secs * 10.0) as usize {
+                    let (next, tell) = muted_talk(t, db, 0.1);
+                    t = next;
+                    told += tell as u32;
+                }
+            }
+            told
+        };
+        assert_eq!(run(&[(-60.0, 60.0)]), 0, "a quiet room");
+        assert_eq!(run(&[(-20.0, 0.5), (-60.0, 5.0), (-10.0, 1.0), (-60.0, 5.0)]), 0, "a cough, then a door");
+        assert_eq!(run(&[(-30.0, 1.5), (-60.0, 0.6), (-30.0, 2.0)]), 1, "talking with a pause");
+        assert_eq!(run(&[(-30.0, 60.0)]), 1, "not again and again");
+    }
 
     #[test]
     fn missing_permissions_banner_points_at_its_button() {

@@ -121,6 +121,10 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         .show(ui, |ui| {
             toolbar(ui, |ui| {
                 ui.label(RichText::new("Chat").font(theme::semibold(BODY)));
+                if let Some(n) = st.viewers() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{n} watching")).size(SECONDARY).color(p.secondary));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let pin = egui::Button::selectable(s.chat_on_top, "On top");
                     if ui.add(pin).on_hover_text("Keep this window over other apps").clicked() {

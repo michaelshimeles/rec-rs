@@ -4,6 +4,7 @@ mod awake;
 mod bars;
 mod camera;
 mod capture;
+mod card;
 mod chat;
 mod compose;
 mod disk;
@@ -278,10 +279,14 @@ pub struct RecordArgs {
     /// Live encode (replay and streams) size.
     #[arg(long, default_value = "1080p")]
     live_resolution: String,
-    /// Live video bitrate in kb/s. Default: the platform's recommendation
+    /// Stream one encode to every destination, at the lowest of their
+    /// limits. By default each quality they need is encoded apart, so
+    /// Twitch's 6 Mb/s doesn't hold YouTube back.
+    #[arg(long)]
+    one_encode: bool,
+    /// Live video bitrate in kb/s. Default: each platform's recommendation
     /// for the size and frame rate (YouTube 4K60 45 Mb/s H.264 or 35 HEVC,
-    /// Twitch at most 6 Mb/s, Kick at most 8, X at most 40), else YouTube's. With several
-    /// destinations, the lowest of them.
+    /// Twitch at most 6 Mb/s, Kick at most 8, X at most 40), else YouTube's.
     #[arg(long)]
     stream_bitrate: Option<u32>,
     /// Live video codec: auto (HEVC when every destination is YouTube),
@@ -533,6 +538,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
         mic_offset_ms: a.mic_offset_ms,
         write: !a.no_record,
         split: a.split.map(|m| m * 60.0),
+        card: None,
         live: None,
         streams: vec![],
     };
@@ -589,35 +595,50 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
     if a.replay.is_some() || !a.stream.is_empty() {
         let live = live::Live::new();
         let (lw, lh) = live_box(&a.live_resolution)?;
+        let config = |platforms: &[live::Platform]| {
+            let (preset_kbps, max_h, hevc) = live::shared_preset(platforms, lh.min(h), a.fps.min(60), &a.stream_codec);
+            let kbps = a.stream_bitrate.unwrap_or(preset_kbps);
+            let (lw, lh) = if lh.min(h) > max_h { (max_h * 16 / 9, max_h) } else { (lw.min(w), lh.min(h)) };
+            live::LiveConfig {
+                width: lw,
+                height: lh,
+                bitrate: kbps.clamp(500, 80_000) as u64 * 1000,
+                keyframe_secs: a.keyframe.clamp(0.5, 4.0),
+                cbr: !a.vbr,
+                audio_bitrate: live::shared_audio_kbps(platforms, a.audio_bitrate.clamp(64, 320)) * 1000,
+                hevc,
+            }
+        };
         let platforms: Vec<live::Platform> = a.stream.iter().map(|d| live::platform(&live::destination_url(d))).collect();
-        let (preset_kbps, max_h, hevc) = live::shared_preset(&platforms, lh.min(h), a.fps.min(60), &a.stream_codec);
-        let kbps = a.stream_bitrate.unwrap_or(preset_kbps);
-        let (lw, lh) = if lh.min(h) > max_h { (max_h * 16 / 9, max_h) } else { (lw.min(w), lh.min(h)) };
-        live.set_config(live::LiveConfig {
-            width: lw,
-            height: lh,
-            bitrate: kbps.clamp(500, 80_000) as u64 * 1000,
-            keyframe_secs: a.keyframe.clamp(0.5, 4.0),
-            cbr: !a.vbr,
-            audio_bitrate: live::shared_audio_kbps(&platforms, a.audio_bitrate.clamp(64, 320)) * 1000,
-            hevc,
-        });
+        for (dest, p) in a.stream.iter().zip(&platforms) {
+            let (url, key) = live::resolve_destination(dest)?;
+            opts.streams.push((url, key, if a.one_encode { config(&platforms) } else { config(&[*p]) }));
+        }
+        // The replay buffer shares the best of them.
+        let best = opts.streams.iter().map(|s| s.2.clone()).max_by_key(|c| (c.height, c.bitrate));
+        live.set_config(best.unwrap_or_else(|| config(&[])));
         if !a.quiet {
-            eprintln!(
-                "rec: live encode {lw}x{lh} {} {:.1} Mb/s, keyframe every {} s",
-                if hevc { "HEVC" } else { "H.264" },
-                kbps as f64 / 1000.0,
-                a.keyframe
-            );
+            let mut shown: Vec<live::LiveConfig> = vec![];
+            for c in opts.streams.iter().map(|s| s.2.clone()).chain([live.config()]) {
+                if shown.contains(&c) {
+                    continue;
+                }
+                eprintln!(
+                    "rec: live encode {}x{} {} {:.1} Mb/s, keyframe every {} s",
+                    c.width,
+                    c.height,
+                    if c.hevc { "HEVC" } else { "H.264" },
+                    c.bitrate as f64 / 1e6,
+                    a.keyframe
+                );
+                shown.push(c);
+            }
         }
         if let Some(secs) = a.replay {
             if !(15.0..=300.0).contains(&secs) {
                 bail!("--replay must be 15-300 seconds");
             }
             live.set_replay(Some(secs));
-        }
-        for dest in &a.stream {
-            opts.streams.push(live::resolve_destination(dest)?);
         }
         opts.live = Some(live);
     }

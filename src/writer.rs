@@ -450,6 +450,10 @@ pub struct Sink {
     /// one (another mic took over) is converted.
     stem_format: [Option<objc2_core_audio_types::AudioStreamBasicDescription>; 2],
     stem_resampler: [Option<crate::mixer::Resampler>; 2],
+    /// Covers the picture and silences the mic while set.
+    card: Option<crate::card::Card>,
+    card_painter: Option<crate::card::Painter>,
+    volumes: [Volume; 2],
     split: Option<Split>,
     closing: Option<Closing>,
     finishing: Vec<Finishing>,
@@ -603,6 +607,9 @@ impl Sink {
             audio_seen: [None; 2],
             stem_format: [None; 2],
             stem_resampler: [None, None],
+            card: None,
+            card_painter: None,
+            volumes,
             split: None,
             closing: None,
             finishing: vec![],
@@ -631,9 +638,33 @@ impl Sink {
     /// Move the faders: the new levels apply to everything captured from
     /// now on, in every track and the live encode.
     pub fn set_volumes(&mut self, volumes: [Volume; 2]) {
+        self.volumes = volumes;
         for (i, v) in volumes.into_iter().enumerate() {
-            self.faders[i].set(v.gain());
+            // Nobody is heard from behind a card.
+            let covered = i == AudioKind::Mic as usize && self.card.is_some();
+            self.faders[i].set(if covered { 0.0 } else { v.gain() });
             self.meter_gain[i] = v.fader_gain();
+        }
+    }
+
+    /// Cover the picture with a card, or uncover it.
+    pub fn set_card(&mut self, card: Option<crate::card::Card>) {
+        self.card = card;
+        self.set_volumes(self.volumes);
+    }
+
+    /// Get ready for camera scenes in a session that began without a camera.
+    /// Its buffers can be Y'CbCr, which the compositor draws into as well.
+    pub fn add_compositor(&mut self, pip: crate::compose::PipSpec, adjust: &crate::look::Adjust) {
+        let (w, h, f) = self.out_spec;
+        let mut c = Compositor::new(w, h, pip);
+        c.set_adjust(adjust);
+        self.compositor = Some(c);
+        if self.out.is_none() && self.own_pool.is_none() {
+            self.own_pool = Some(make_pool(w, h, f));
+        }
+        if self.scaler.is_some() {
+            self.scaled_pool = Some(make_pool(w, h, f));
         }
     }
 
@@ -1407,7 +1438,7 @@ impl Sink {
                     }
                 }
             }
-            if screen.is_none() && self.scene != Scene::Cam {
+            if screen.is_none() && self.scene != Scene::Cam && self.card.is_none() {
                 continue;
             }
             // A slot one file can't take is dropped from all of them, so
@@ -1440,8 +1471,14 @@ impl Sink {
             // The scene, composed: for the composed file, the preview and the
             // live encode (only for those two with separate files alone).
             let compose = self.out.is_some() || self.sep.is_none() || want_preview || want_live;
+            let card = match &self.card {
+                Some(c) if compose => self.card_painter.get_or_insert_default().frame(c, slot_t, self.out_spec),
+                _ => None,
+            };
             let frame: Option<CFRetained<CVPixelBuffer>> = if !compose {
                 None
+            } else if card.is_some() {
+                card
             } else if self.compositor.is_some() {
                 let Some(buf) = self.new_output_buffer() else {
                     if write {
@@ -2031,6 +2068,82 @@ mod tests {
         assert!((level(1.0, a) - 0.25).abs() < 0.03, "{}", level(1.0, a));
         assert!(level(4.0, a) < 0.005 && level(4.0, b) < 0.005);
         assert!((level(8.0, b) - 0.25).abs() < 0.03, "{}", level(8.0, b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session that began without a camera draws the overlay into its
+    /// Y'CbCr buffers with the same colors as one with BGRA buffers.
+    #[test]
+    fn a_camera_added_later_looks_the_same() {
+        use crate::compose::{Compositor, PipSpec, tests::paint};
+        let screen = paint(640, 360, |x, y| [(x * 255 / 640) as u8, (y * 255 / 360) as u8, 90, 255]);
+        let cam = paint(320, 180, |x, _| if x < 160 { [40, 90, 220, 255] } else { [200, 180, 40, 255] });
+        let decoded = |format: u32| {
+            let pool = crate::util::make_pool(640, 360, format);
+            let mut buf = std::ptr::null_mut();
+            unsafe { objc2_core_video::CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
+            let out = unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            Compositor::new(640, 360, PipSpec::default()).render(crate::compose::Scene::ScreenCam, Some(&screen), Some((&cam, crate::bars::Bars::NONE)), &out);
+            // Back to RGB by the buffer's own marks, as a player does.
+            let rgb = crate::util::make_pool(640, 360, crate::util::PIX_BGRA);
+            let mut buf = std::ptr::null_mut();
+            unsafe { objc2_core_video::CVPixelBufferPool::create_pixel_buffer(None, &rgb, std::ptr::NonNull::from(&mut buf)) };
+            let back = unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            assert!(crate::scale::FrameScaler::new(640, 360).unwrap().scale(&out, &back));
+            pixels(&back)
+        };
+        let (a, b) = (decoded(crate::util::PIX_BGRA), decoded(crate::util::PIX_420V));
+        // Away from the overlay's edges, where chroma is shared by 4 pixels.
+        let mean = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+        assert!(mean < 1.5, "colors differ by {mean} on average");
+    }
+
+    /// A card covers the picture and silences the mic, from one frame to the
+    /// next and back, and nothing else changes.
+    #[test]
+    fn a_card_covers_the_picture_and_the_mic() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("rec-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mov");
+        let v = VideoSpec { width: 640, height: 360, fps: 30, codec: Codec::H264, bitrate: 2_000_000, pixel_format: crate::util::PIX_420V };
+        let vols = [Volume { db: 0.0, muted: false }; 2];
+        let mut s = Sink::new(Some(&path), &v, false, true, AudioLayout::Both, vols, None, Scene::Screen, None).unwrap();
+        let bright = crate::compose::color_probe::gray(230, None);
+        for i in 0..90i64 {
+            match i {
+                30 => s.set_card(Some(crate::card::Card { title: "Be right back".into(), ..Default::default() })),
+                60 => s.set_card(None),
+                _ => {}
+            }
+            // A 420v frame of one gray, scaled up from the test's.
+            let pool = make_pool(640, 360, PIX_420V);
+            let mut buf = std::ptr::null_mut();
+            unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
+            let f: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            assert!(crate::scale::FrameScaler::new(640, 360).unwrap().scale(&bright, &f));
+            s.push_screen(unsafe { CMTime::new(1000 * 30 + i, 30) }, f);
+            for k in (i * 100 + 29) / 30..((i + 1) * 100 + 29) / 30 {
+                s.push_audio(AudioKind::Mic, &crate::synth::mic_buffer(1000.0 + k as f64 / 100.0, true).unwrap());
+            }
+            for _ in 0..500 {
+                s.emit_until(1000.0 + i as f64 / 30.0);
+                if s.next_slot > i {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let st = s.finish(1000.0 + 3.0 - 0.01).unwrap();
+        assert_eq!((st.video_frames_out, st.video_drops), (90, 0));
+        let run = |args: &[&str]| std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(args).arg("-").output().unwrap().stdout;
+        let luma = run(&["-vf", "scale=1:1:flags=area,format=gray", "-f", "rawvideo"]);
+        assert_eq!(luma.len(), 90);
+        assert!(luma[..30].iter().chain(&luma[60..]).all(|l| *l > 200), "{luma:?}");
+        assert!(luma[30..60].iter().all(|l| *l < 70), "{luma:?}");
+        let pcm: Vec<f32> = run(&["-ac", "1", "-ar", "48000", "-f", "f32le"]).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let peak = |a: f64, b: f64| pcm[(a * 48000.0) as usize..(b * 48000.0) as usize].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak(0.2, 0.9) > 0.2 && peak(1.1, 1.9) < 0.001 && peak(2.1, 2.9) > 0.2, "{} {} {}", peak(0.2, 0.9), peak(1.1, 1.9), peak(2.1, 2.9));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

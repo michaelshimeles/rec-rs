@@ -83,6 +83,14 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                 } else if st.preview.is_some() {
                     pill(ui, "PREVIEW", p.control, p.secondary);
                 }
+                if st.cover.is_some() {
+                    ui.add_space(4.0);
+                    pill(ui, "CARD ON", Color32::from_rgb(0xff, 0x95, 0x00), Color32::WHITE);
+                }
+                if st.muted_live() {
+                    ui.add_space(4.0);
+                    pill(ui, "MIC MUTED", Color32::from_rgb(0xff, 0x95, 0x00), Color32::WHITE);
+                }
                 if st.interrupted.is_some() {
                     ui.add_space(4.0);
                     pill(ui, "SCREEN LOST, RETRYING", Color32::from_rgb(0xff, 0x95, 0x00), Color32::WHITE);
@@ -91,6 +99,7 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                 if live > 0 {
                     ui.add_space(4.0);
                     let text = if live == st.streams.len() { "LIVE".to_string() } else { format!("LIVE {live}/{}", st.streams.len()) };
+                    let text = st.viewers().map_or(text.clone(), |n| format!("{text}  {n} watching"));
                     pill(ui, &text, RED, Color32::WHITE);
                 }
                 if let Some((text, at)) = &st.notice
@@ -675,14 +684,18 @@ fn sources(ui: &mut Ui, st: &mut State) {
                 Scene::ScreenCam => "Screen + Cam",
                 Scene::Cam => "Camera",
             };
-            (scene, label, idle || st.can_switch_live(scene), "Start the recording with a camera scene to switch live")
+            (scene, label, true, "")
         })
         .collect();
+    // A camera scene in a recording without a camera starts the camera
+    // first, and the scene changes once it shows a picture.
     if w::segmented(ui, &mut s.scene, &scenes)
+        && st.can_switch_live(s.scene)
         && let Some(r) = &st.recording
     {
         r.set_scene(s.scene);
     }
+    cover_controls(ui, st, &mut s);
 
     w::header(ui, Icon::Display, "Screen");
     w::card(ui, |ui| {
@@ -773,6 +786,54 @@ fn sources(ui: &mut Ui, st: &mut State) {
         st.apply_hide();
         let _ = st.settings.save();
     }
+}
+
+/// The cards that cover the picture: "Starting soon" and "Be right back".
+fn cover_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
+    use super::Cover;
+    let p = theme::pal(ui);
+    ui.add_space(8.0);
+    w::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            let soon = matches!(st.cover, Some(Cover::Soon(_)));
+            let back = st.cover == Some(Cover::Back);
+            for (on, label, tip) in [(soon, "Starting soon", "A card with a countdown"), (back, "Be right back", "A card for a break (⇧⌘B while streaming)")] {
+                let b = egui::Button::selectable(on, label).frame_when_inactive(true).min_size(vec2(width, 26.0));
+                if ui.add_sized(vec2(width, 26.0), b).on_hover_text(tip).clicked() {
+                    let next = match (on, label == "Starting soon") {
+                        (true, _) => None,
+                        (_, true) => Some(st.soon()),
+                        (_, false) => Some(Cover::Back),
+                    };
+                    st.cmds.push(Cmd::Cover(next));
+                }
+            }
+        });
+        if st.cover.is_some() {
+            w::hint(ui, "Viewers see the card, and your mic is off. Click it again to go back.");
+        }
+        let edit = egui::CollapsingHeader::new(RichText::new("Words and countdown").size(SECONDARY).color(p.secondary)).id_salt("cards");
+        edit.show_unindented(ui, |ui| {
+            let line = |ui: &mut Ui, label: &str, text: &mut String, hint: &str| {
+                w::field(ui, label, 72.0, |ui| {
+                    ui.add(egui::TextEdit::singleline(text).hint_text(hint).char_limit(80).margin(vec2(8.0, 4.0)).desired_width(ui.available_width()));
+                });
+            };
+            line(ui, "Start", &mut s.soon_title, "Starting soon");
+            w::field(ui, "Counts", 72.0, |ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 58.0).max(40.0);
+                ui.add(egui::Slider::new(&mut s.soon_minutes, 0..=30).show_value(false));
+                let text = if s.soon_minutes == 0 { "Off".to_string() } else { format!("{} min", s.soon_minutes) };
+                w::slot(ui, 50.0, Align::Max, RichText::new(text).size(SECONDARY + 1.0).color(p.secondary));
+            });
+            line(ui, "Break", &mut s.back_title, "Be right back");
+            line(ui, "", &mut s.back_line, "A line under it (optional)");
+        });
+        w::divider(ui);
+        w::row(ui, "Go live behind a card", |ui| w::switch(ui, &mut s.start_with_card, true))
+            .on_hover_text("Go Live starts with \"Starting soon\", so nobody sees your screen until you're ready");
+    });
 }
 
 /// Apps and windows left out of the recording while they stay on screen,
@@ -1096,6 +1157,8 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
     let mut blocker: Option<String> = None;
     let mut remove = None;
     let busy = live || st.going_live;
+    // A destination was turned on or off while live.
+    let mut changed = false;
     title_field(ui, st, s);
     for (i, d) in s.stream_dests.iter_mut().enumerate() {
         if i > 0 {
@@ -1104,11 +1167,15 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         let url = d.url();
         let x = d.dest == "x";
         if d.is_service() {
-            w::row(ui, &d.name(), |ui| w::switch(ui, &mut d.enabled, !live));
+            let before = d.enabled;
+            w::row(ui, &d.name(), |ui| w::switch(ui, &mut d.enabled, !st.going_live));
+            changed |= live && d.enabled != before && (before || st.can_stream_to(d));
         } else {
             let width = ui.available_width();
             ui.allocate_ui_with_layout(vec2(width, w::ROW_H), Layout::right_to_left(Align::Center), |ui| {
-                w::switch(ui, &mut d.enabled, !live);
+                let before = d.enabled;
+                w::switch(ui, &mut d.enabled, !st.going_live);
+                changed |= live && d.enabled != before && (before || st.can_stream_to(d));
                 if ui.add_enabled(!live, egui::Button::new("×").min_size(vec2(24.0, 24.0))).on_hover_text("Remove this server").clicked() {
                     remove = Some(i);
                 }
@@ -1126,8 +1193,9 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
             continue;
         }
         on += 1;
-        if live {
-            stream_status(ui, st.streams.iter().find(|x| x.dest == *d));
+        let running = st.streams.iter().find(|x| x.dest == *d);
+        if live && (running.is_some() || st.going_live) {
+            stream_status(ui, running);
             if x {
                 x_studio(ui, "X shows it once you press Go Live in Live Studio.");
             }
@@ -1187,12 +1255,16 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
                 );
                 if ui.add_enabled(!input.trim().is_empty(), egui::Button::new("Save").min_size(vec2(bw, 24.0))).clicked() {
                     st.save_stream_key(&url);
+                    changed |= live;
                 }
             });
         }
     }
     if let Some(i) = remove {
         s.stream_dests.remove(i);
+    }
+    if changed {
+        st.cmds.push(Cmd::SyncStreams);
     }
     w::divider(ui);
     if ui.add_enabled(!live, egui::Button::new("+ Add Server")).on_hover_text("Another platform's RTMP or RTMPS server, or a WHIP endpoint").clicked() {
@@ -1225,18 +1297,27 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
     if resp.clicked() {
         st.cmds.push(Cmd::ToggleStream);
     }
-    if n > 1 {
-        let c = s.live_config();
-        w::hint(
-            ui,
-            &format!(
-                "One encode feeds them all: up to {}p {} at {:.1} Mb/s, within every destination's limits.",
-                c.height,
-                if c.hevc { "HEVC" } else { "H.264" },
-                c.bitrate as f64 / 1e6
-            ),
-        );
+    if n > 0 {
+        w::hint(ui, &quality_text(s));
     }
+}
+
+/// What each destination gets, and what that takes to upload.
+fn quality_text(s: &Settings) -> String {
+    let show = |c: &crate::live::LiveConfig| format!("{}p {} {:.0} Mb/s", c.height, if c.hevc { "HEVC" } else { "H.264" }, c.bitrate as f64 / 1e6);
+    let mut groups: Vec<(crate::live::LiveConfig, Vec<String>)> = vec![];
+    for d in s.stream_targets() {
+        let c = s.live_config_for(&d);
+        match groups.iter_mut().find(|g| g.0 == c) {
+            Some(g) => g.1.push(d.name()),
+            None => groups.push((c, vec![d.name()])),
+        }
+    }
+    let each = match groups.as_slice() {
+        [(c, _)] => format!("Up to {}.", show(c)),
+        _ => groups.iter().map(|(c, names)| format!("{}: up to {}.", names.join(", "), show(c))).collect::<Vec<_>>().join(" "),
+    };
+    format!("{each} Your upload needs about {:.0} Mb/s.", (s.upload_rate() as f64 * 1.2 / 1e6).ceil())
 }
 
 /// The stream's title, when an account can set it. While live, a changed
@@ -1334,7 +1415,13 @@ fn stream_status(ui: &mut Ui, stream: Option<&Stream>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new("●").size(SECONDARY).color(RED));
-            let text = format!("{}  {:.1} Mb/s  {} dropped", crate::record::clock(status.duration), status.bitrate / 1e6, status.dropped_frames);
+            let mut text = format!("{}  {:.1} Mb/s", crate::record::clock(status.duration), status.bitrate / 1e6);
+            if status.dropped_frames > 0 {
+                text += &format!("  {} dropped", status.dropped_frames);
+            }
+            if let Some(n) = stream.viewers {
+                text += &format!("  {n} watching");
+            }
             ui.label(RichText::new(text).size(SECONDARY).color(p.text));
         });
     } else {
@@ -1581,18 +1668,15 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
         });
     });
     // Below the grid: a long line in it would widen the whole column.
-    let c = s.live_config();
-    w::hint(
-        ui,
-        &format!(
-            "Goes out at up to {}x{} {}, {:.1} Mb/s, with {} kb/s audio: what every platform you turned on accepts. The frame keeps its shape and is never larger than the recording.",
-            c.width,
-            c.height,
-            if c.hevc { "HEVC" } else { "H.264" },
-            c.bitrate as f64 / 1e6,
-            c.audio_bitrate / 1000,
-        ),
-    );
+    ui.add_enabled(!streaming, egui::Checkbox::new(&mut s.stream_shared, "One encode for every platform"))
+        .on_hover_text("Less work for the Mac, but everyone gets the lowest quality among them");
+    let text = if s.stream_targets().is_empty() {
+        let c = s.live_config();
+        format!("The replay buffer keeps up to {}p at {:.1} Mb/s.", c.height, c.bitrate as f64 / 1e6)
+    } else {
+        quality_text(&s)
+    };
+    w::hint(ui, &format!("{text} The frame keeps its shape and is never larger than the recording."));
     if streaming {
         ui.label(RichText::new("Stop streaming to change the live encode.").size(SECONDARY).color(theme::pal(ui).secondary));
     }

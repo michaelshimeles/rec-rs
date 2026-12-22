@@ -474,6 +474,9 @@ impl Compositor {
     /// Draw one output frame. `cam` comes with the black bars to crop off
     /// it (see `bars`).
     pub fn render(&mut self, scene: Scene, screen: Option<&CVPixelBuffer>, cam: Option<(&CVPixelBuffer, Bars)>, out: &CVPixelBuffer) {
+        if objc2_core_video::CVPixelBufferGetPixelFormatType(out) != PIX_BGRA {
+            crate::scale::tag_bt709(out);
+        }
         unsafe {
             let canvas = rect(0.0, 0.0, self.w, self.h);
             let black = CIImage::imageWithColor(&CIColor::colorWithRed_green_blue(0.0, 0.0, 0.0)).imageByCroppingToRect(canvas);

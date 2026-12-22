@@ -1,5 +1,7 @@
-//! Live outputs: one shared H.264 + AAC/Opus encode of the composited
-//! output, fanned out to the replay buffer and any streams (RTMP, WHIP).
+//! Live outputs: encodes of the composited output for the replay buffer and
+//! the streams (RTMP, WHIP). Outputs that want the same encode share it, and
+//! one that wants another size or bitrate gets its own, so a platform with
+//! low limits doesn't hold the others back.
 //!
 //! The capture session feeds every output frame and every audio buffer in
 //! (on the host clock, independent of recording pauses). Nothing is encoded
@@ -13,8 +15,8 @@ pub mod video;
 pub mod whip;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Result;
 use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
@@ -24,7 +26,7 @@ use crate::writer::AudioKind;
 use audio::{AudioCodec, AudioEncoder, AudioPacket};
 use video::{VideoConfig, VideoEncoder, VideoPacket};
 
-/// Settings of the shared live encode.
+/// Settings of a live encode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveConfig {
     /// Encode size (frames of another size are scaled by VideoToolbox).
@@ -135,6 +137,8 @@ impl Hub {
 }
 
 struct Encoders {
+    /// The settings the encoders were made for.
+    cfg: LiveConfig,
     video: Option<VideoEncoder>,
     aac: Option<AudioEncoder>,
     opus: Option<AudioEncoder>,
@@ -169,21 +173,39 @@ const MAX_FILL: f64 = 3.0;
 
 type Made = Arc<Mutex<Option<Result<VideoEncoder>>>>;
 
-pub struct Live {
+/// One encode and the outputs it feeds.
+///
+/// VideoToolbox can make a caller wait, for seconds when the Mac is busy, to
+/// encode a frame and also to end a session. So only the encode's own thread
+/// (`Worker`) locks `enc`; other threads leave it a note.
+struct Encode {
     hub: Arc<Mutex<Hub>>,
     /// A video encoder finished in the background.
     made: Made,
     enc: Mutex<Encoders>,
     cfg: Mutex<LiveConfig>,
     active: AtomicBool,
-    next_id: Mutex<u64>,
+    /// An output was added: it needs a keyframe.
+    want_key: AtomicBool,
 }
 
-impl Default for Live {
+impl Encoders {
+    /// End the encoders; the next frame makes new ones.
+    fn reset(&mut self) {
+        self.video = None;
+        self.aac = None;
+        self.opus = None;
+        self.last_frame = None;
+        self.audio_end = None;
+    }
+}
+
+impl Default for Encode {
     fn default() -> Self {
-        Live {
+        Encode {
             hub: Arc::default(),
             enc: Mutex::new(Encoders {
+                cfg: LiveConfig::default(),
                 video: None,
                 aac: None,
                 opus: None,
@@ -198,68 +220,62 @@ impl Default for Live {
             made: Arc::default(),
             cfg: Mutex::new(LiveConfig::default()),
             active: AtomicBool::new(false),
-            next_id: Mutex::new(1),
+            want_key: AtomicBool::new(false),
         }
     }
 }
 
-impl Live {
-    pub fn new() -> Arc<Live> {
-        Arc::new(Live::default())
-    }
-
+impl Encode {
     /// Something consumes the encode (replay buffer or a stream).
-    pub fn active(&self) -> bool {
+    fn active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// Call without holding the hub lock (lock order: encoders, then hub).
     fn update_active(&self) {
-        let on = {
-            let hub = self.hub.lock().unwrap();
-            hub.replay.is_some() || !hub.outputs.is_empty()
-        };
-        self.active.store(on, Ordering::Relaxed);
-        if !on {
-            // Free the hardware encoder when idle.
+        let hub = self.hub.lock().unwrap();
+        self.active.store(hub.replay.is_some() || !hub.outputs.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Free the hardware encoder when nothing needs it.
+    fn rest(&self) {
+        if !self.active() {
             let mut e = self.enc.lock().unwrap();
-            e.video = None;
-            e.aac = None;
-            e.opus = None;
+            e.reset();
             e.mixer = None;
-            e.last_frame = None;
-            e.audio_end = None;
         }
     }
 
-    pub fn config(&self) -> LiveConfig {
+    fn config(&self) -> LiveConfig {
         self.cfg.lock().unwrap().clone()
     }
 
-    /// Change the encode; the encoder restarts with a keyframe. The replay
-    /// buffer starts over (a clip holds one set of parameter sets).
-    pub fn set_config(&self, c: LiveConfig) {
-        let mut cfg = self.cfg.lock().unwrap();
-        if *cfg != c {
-            *cfg = c;
-            let mut e = self.enc.lock().unwrap();
-            e.video = None;
-            e.aac = None;
-            e.opus = None;
-            e.last_frame = None;
-            e.audio_end = None;
-            // Lock order: encoders, then hub.
+    /// Change the encode: it restarts with a keyframe at the next frame.
+    fn set_config(&self, c: LiveConfig) {
+        *self.cfg.lock().unwrap() = c;
+    }
+
+    /// Restart the encoders if the settings changed. The replay buffer starts
+    /// over (a clip holds one set of parameter sets).
+    fn apply_config(&self) -> LiveConfig {
+        let cfg = self.config();
+        let mut e = self.enc.lock().unwrap();
+        if e.cfg != cfg {
+            e.cfg = cfg.clone();
+            e.reset();
+            self.made.lock().unwrap().take();
+            e.creating = false;
             let mut hub = self.hub.lock().unwrap();
             hub.formats = Formats::default();
             if let Some(r) = &mut hub.replay {
                 r.clear();
             }
         }
+        cfg
     }
 
     /// A capture session starts: which audio sources it delivers (already
     /// through their faders).
-    pub fn begin_session(&self, system: bool, mic: bool) {
+    fn begin_session(&self, system: bool, mic: bool) {
         let mut e = self.enc.lock().unwrap();
         e.sources = [system, mic];
         e.mixer = None;
@@ -267,15 +283,15 @@ impl Live {
     }
 
     /// One composited output frame at host time `t` (seconds).
-    pub fn video(&self, frame: &CVPixelBuffer, t: f64, fps: u32) {
+    fn video(&self, frame: &CVPixelBuffer, t: f64, fps: u32) {
         if !self.active() {
             return;
         }
-        let cfg = self.config();
+        let cfg = self.apply_config();
         let (want_key, hevc) = {
             let mut hub = self.hub.lock().unwrap();
             let key = hub.outputs.iter_mut().fold(false, |k, (_, o)| o.take_keyframe_request() | k);
-            (key, cfg.hevc && hub.outputs.iter().all(|(_, o)| o.accepts_hevc()))
+            (key | self.want_key.swap(false, Ordering::SeqCst), cfg.hevc && hub.outputs.iter().all(|(_, o)| o.accepts_hevc()))
         };
         let mut e = self.enc.lock().unwrap();
         if e.video.as_ref().is_some_and(|v| v.cfg.hevc != hevc) {
@@ -374,7 +390,7 @@ impl Live {
     }
 
     /// Captured audio (decoded to stereo f32) of `kind` at host time `pts`.
-    pub fn audio(&self, kind: AudioKind, pts: f64, rate: f64, frames: Vec<[f32; 2]>) {
+    fn audio(&self, kind: AudioKind, pts: f64, rate: f64, frames: Vec<[f32; 2]>) {
         if !self.active() {
             return;
         }
@@ -395,10 +411,8 @@ impl Live {
     }
 
     fn encode_audio(&self, t: f64, frames: &[[f32; 2]]) {
-        let (cfg, wants_opus) = {
-            let hub = self.hub.lock().unwrap();
-            (self.config(), hub.outputs.iter().any(|(_, o)| o.wants_opus()))
-        };
+        let cfg = self.apply_config();
+        let wants_opus = self.hub.lock().unwrap().outputs.iter().any(|(_, o)| o.wants_opus());
         let mut packets = vec![];
         {
             let mut e = self.enc.lock().unwrap();
@@ -453,7 +467,7 @@ impl Live {
     // --- Replay buffer -------------------------------------------------
 
     /// Keep the last `secs` seconds (None turns the buffer off).
-    pub fn set_replay(&self, secs: Option<f64>) {
+    fn set_replay(&self, secs: Option<f64>) {
         {
             let mut hub = self.hub.lock().unwrap();
             match (secs, hub.replay.as_mut()) {
@@ -466,14 +480,13 @@ impl Live {
     }
 
     /// (seconds held, bytes held), if the replay buffer is on.
-    pub fn replay_stats(&self) -> Option<(f64, usize)> {
+    fn replay_stats(&self) -> Option<(f64, usize)> {
         self.hub.lock().unwrap().replay.as_ref().map(|r| (r.held(), r.bytes()))
     }
 
-    /// Save the buffer to `path` (an .mp4) on a background thread. The
-    /// buffer keeps running.
-    pub fn save_replay(&self, path: PathBuf) -> Result<std::thread::JoinHandle<Result<PathBuf>>> {
-        // Make sure everything captured so far is in the snapshot.
+    /// Save the buffer to `path` (an .mp4). It keeps running. Blocks: the
+    /// frames still in the encoder belong in the clip.
+    fn save_replay(&self, path: PathBuf) -> Result<PathBuf> {
         if let Some(v) = self.enc.lock().unwrap().video.as_ref() {
             v.flush();
         }
@@ -486,34 +499,244 @@ impl Live {
         if v.is_empty() {
             anyhow::bail!("the replay buffer is still empty");
         }
-        Ok(std::thread::spawn(move || objc2::rc::autoreleasepool(|_| replay::write_mp4(&path, &v, &a, &cookie))))
+        replay::write_mp4(&path, &v, &a, &cookie)
     }
 
     // --- Streams -------------------------------------------------------
 
-    pub fn add_output(&self, o: Box<dyn Output>) -> u64 {
+    fn add_output(&self, id: u64, o: Box<dyn Output>) {
+        self.hub.lock().unwrap().outputs.push((id, o));
+        self.update_active();
+        // A new viewer needs a keyframe and the codec headers.
+        self.want_key.store(true, Ordering::SeqCst);
+    }
+
+    /// Take an output out.
+    fn take_output(&self, id: u64) -> Option<Box<dyn Output>> {
+        let removed = {
+            let mut hub = self.hub.lock().unwrap();
+            let i = hub.outputs.iter().position(|(i, _)| *i == id);
+            i.map(|i| hub.outputs.remove(i).1)
+        };
+        self.update_active();
+        removed
+    }
+
+    fn statuses(&self) -> Vec<(u64, OutputStatus)> {
+        self.hub.lock().unwrap().outputs.iter().map(|(i, o)| (*i, o.status())).collect()
+    }
+
+    fn take_all(&self) -> Vec<Box<dyn Output>> {
+        let outs = std::mem::take(&mut self.hub.lock().unwrap().outputs);
+        self.update_active();
+        outs.into_iter().map(|(_, o)| o).collect()
+    }
+}
+
+type Frame = crate::util::SendBox<objc2_core_foundation::CFRetained<CVPixelBuffer>>;
+
+enum Job {
+    /// Nothing may need the encode any more.
+    Rest,
+    Begin(bool, bool),
+    Video(Frame, f64, u32),
+    Audio(AudioKind, f64, f64, Vec<[f32; 2]>),
+}
+
+/// Frames that may wait for an encode. ScreenCaptureKit has only a few
+/// buffers to fill, so it can't be many.
+const WAITING_MAX: usize = 4;
+
+/// An encode on a thread of its own. VideoToolbox makes the caller wait when
+/// the hardware falls behind, and the capture must never wait: it holds the
+/// lock that the recording and the UI need too. A frame that comes while
+/// `WAITING_MAX` are waiting is skipped, in the streams only.
+struct Worker {
+    encode: Arc<Encode>,
+    jobs: mpsc::Sender<Job>,
+    waiting: Arc<AtomicUsize>,
+    skipped: AtomicU64,
+}
+
+impl Worker {
+    fn new() -> Worker {
+        let (jobs, rx) = mpsc::channel();
+        let (encode, waiting) = (Arc::new(Encode::default()), Arc::new(AtomicUsize::new(0)));
+        let (e, w) = (encode.clone(), waiting.clone());
+        // It ends when the sender goes with the worker.
+        let run = move || {
+            for job in rx {
+                objc2::rc::autoreleasepool(|_| match job {
+                    Job::Rest => e.rest(),
+                    Job::Begin(system, mic) => e.begin_session(system, mic),
+                    Job::Video(f, t, fps) => {
+                        e.video(&f.0, t, fps);
+                        w.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Job::Audio(kind, pts, rate, frames) => e.audio(kind, pts, rate, frames),
+                });
+            }
+        };
+        std::thread::Builder::new().name("rec.live".into()).spawn(run).expect("spawn a live encode");
+        Worker { encode, jobs, waiting, skipped: AtomicU64::new(0) }
+    }
+
+    fn send(&self, j: Job) {
+        let _ = self.jobs.send(j);
+    }
+
+    fn video(&self, frame: &CVPixelBuffer, t: f64, fps: u32) {
+        if !self.encode.active() {
+            return;
+        }
+        if self.waiting.load(Ordering::SeqCst) >= WAITING_MAX {
+            self.skipped.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.send(Job::Video(crate::util::SendBox(objc2_core_foundation::Type::retain(frame)), t, fps));
+    }
+
+    fn audio(&self, kind: AudioKind, pts: f64, rate: f64, frames: Vec<[f32; 2]>) {
+        if self.encode.active() {
+            self.send(Job::Audio(kind, pts, rate, frames));
+        }
+    }
+
+    /// Its outputs, with the frames skipped here among the dropped ones.
+    fn statuses(&self) -> Vec<(u64, OutputStatus)> {
+        let skipped = self.skipped.load(Ordering::SeqCst);
+        let mut all = self.encode.statuses();
+        all.iter_mut().for_each(|(_, s)| s.dropped_frames += skipped);
+        all
+    }
+}
+
+/// Every live encode. The replay buffer's is always there (and idle while
+/// the buffer is off and nothing shares it); streams with other settings add
+/// theirs while they run.
+pub struct Live {
+    /// The replay buffer's encode.
+    main: Arc<Worker>,
+    extra: Mutex<Vec<Arc<Worker>>>,
+    next_id: Mutex<u64>,
+    /// Audio sources of the running capture session, for new encodes.
+    sources: Mutex<[bool; 2]>,
+    /// Outputs saying goodbye to their servers.
+    stopping: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// Streams get this long to end when Rec quits.
+const GOODBYE: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Live {
+    pub fn new() -> Arc<Live> {
+        Arc::new(Live { main: Arc::new(Worker::new()), extra: Mutex::default(), next_id: Mutex::new(1), sources: Mutex::default(), stopping: Mutex::default() })
+    }
+
+    fn extra(&self) -> Vec<Arc<Worker>> {
+        self.extra.lock().unwrap().clone()
+    }
+
+    fn each(&self, mut f: impl FnMut(&Worker)) {
+        f(&self.main);
+        self.extra().iter().for_each(|e| f(e));
+    }
+
+    /// Something consumes an encode (replay buffer or a stream).
+    pub fn active(&self) -> bool {
+        self.main.encode.active() || self.extra.lock().unwrap().iter().any(|e| e.encode.active())
+    }
+
+    /// The replay buffer's encode.
+    pub fn config(&self) -> LiveConfig {
+        self.main.encode.config()
+    }
+
+    /// Change the replay buffer's encode (and that of the streams sharing
+    /// it).
+    pub fn set_config(&self, c: LiveConfig) {
+        self.main.encode.set_config(c);
+    }
+
+    pub fn begin_session(&self, system: bool, mic: bool) {
+        *self.sources.lock().unwrap() = [system, mic];
+        self.each(|e| e.send(Job::Begin(system, mic)));
+    }
+
+    pub fn video(&self, frame: &CVPixelBuffer, t: f64, fps: u32) {
+        self.each(|e| e.video(frame, t, fps));
+    }
+
+    pub fn audio(&self, kind: AudioKind, pts: f64, rate: f64, frames: Vec<[f32; 2]>) {
+        for e in self.extra() {
+            e.audio(kind, pts, rate, frames.clone());
+        }
+        self.main.audio(kind, pts, rate, frames);
+    }
+
+    pub fn set_replay(&self, secs: Option<f64>) {
+        self.main.encode.set_replay(secs);
+        if secs.is_none() {
+            self.main.send(Job::Rest);
+        }
+    }
+
+    pub fn replay_stats(&self) -> Option<(f64, usize)> {
+        self.main.encode.replay_stats()
+    }
+
+    /// Save the replay buffer to `path` (an .mp4) in the background.
+    pub fn save_replay(&self, path: PathBuf) -> Result<std::thread::JoinHandle<Result<PathBuf>>> {
+        if self.replay_stats().is_none() {
+            anyhow::bail!("the replay buffer is off");
+        }
+        let e = self.main.encode.clone();
+        Ok(std::thread::spawn(move || objc2::rc::autoreleasepool(|_| e.save_replay(path))))
+    }
+
+    // --- Streams -------------------------------------------------------
+
+    /// Feed `o` from an encode with settings `c`: a running one, or its own.
+    pub fn add_output(&self, o: Box<dyn Output>, c: LiveConfig) -> u64 {
         let id = {
             let mut n = self.next_id.lock().unwrap();
             *n += 1;
             *n
         };
-        self.hub.lock().unwrap().outputs.push((id, o));
-        self.update_active();
-        // A new viewer needs a keyframe and the codec headers.
-        if let Some(v) = self.enc.lock().unwrap().video.as_mut() {
-            v.force_keyframe();
+        if self.config() == c {
+            self.main.encode.add_output(id, o);
+            return id;
         }
+        let mut extra = self.extra.lock().unwrap();
+        let e = match extra.iter().find(|e| e.encode.config() == c) {
+            Some(e) => e.clone(),
+            None => {
+                let e = Arc::new(Worker::new());
+                e.encode.set_config(c);
+                let [system, mic] = *self.sources.lock().unwrap();
+                e.send(Job::Begin(system, mic));
+                extra.push(e.clone());
+                e
+            }
+        };
+        e.encode.add_output(id, o);
         id
     }
 
     /// Start and add an output for every target, all or nothing: when one
     /// can't start, the ones added before it are removed again and the error
     /// has its `name`. Returns the outputs' IDs.
-    pub fn add_outputs<T>(&self, targets: &[T], name: impl Fn(&T) -> String, start: impl Fn(&T) -> Result<Box<dyn Output>>) -> Result<Vec<u64>> {
+    pub fn add_outputs<T>(
+        &self,
+        targets: &[T],
+        name: impl Fn(&T) -> String,
+        start: impl Fn(&T) -> Result<(Box<dyn Output>, LiveConfig)>,
+    ) -> Result<Vec<u64>> {
         let mut added = vec![];
         for t in targets {
             match start(t) {
-                Ok(o) => added.push(self.add_output(o)),
+                Ok((o, c)) => added.push(self.add_output(o, c)),
                 Err(e) => {
                     for id in added {
                         self.remove_output(id);
@@ -526,27 +749,62 @@ impl Live {
     }
 
     pub fn remove_output(&self, id: u64) {
-        let removed = {
-            let mut hub = self.hub.lock().unwrap();
-            let i = hub.outputs.iter().position(|(i, _)| *i == id);
-            i.map(|i| hub.outputs.remove(i))
-        };
-        self.update_active();
-        if let Some((_, mut o)) = removed {
-            o.stop();
+        if let Some(o) = self.main.encode.take_output(id) {
+            self.main.send(Job::Rest);
+            return self.stop(o);
+        }
+        for e in self.extra() {
+            if let Some(o) = e.encode.take_output(id) {
+                self.stop(o);
+                // An encode nobody watches ends, on its own thread.
+                self.extra.lock().unwrap().retain(|e| e.encode.active());
+                return;
+            }
         }
     }
 
     pub fn statuses(&self) -> Vec<(u64, OutputStatus)> {
-        self.hub.lock().unwrap().outputs.iter().map(|(i, o)| (*i, o.status())).collect()
+        let mut all = vec![];
+        self.each(|e| all.extend(e.statuses()));
+        all
     }
 
+    /// End an output in the background: one that is connecting can take many
+    /// seconds to notice.
+    fn stop(&self, mut o: Box<dyn Output>) {
+        let mut all = self.stopping.lock().unwrap();
+        all.retain(|h| !h.is_finished());
+        all.push(std::thread::spawn(move || o.stop()));
+    }
+
+    /// Stop every stream, and give them a moment to end properly.
     pub fn stop_all(&self) {
-        let outs = std::mem::take(&mut self.hub.lock().unwrap().outputs);
-        for (_, mut o) in outs {
-            o.stop();
+        self.each(|e| {
+            e.encode.take_all().into_iter().for_each(|o| self.stop(o));
+            e.send(Job::Rest);
+        });
+        let end = std::time::Instant::now() + GOODBYE;
+        while self.stopping.lock().unwrap().iter().any(|h| !h.is_finished()) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        self.update_active();
+        self.extra.lock().unwrap().clear();
+    }
+
+    /// How many encodes are running.
+    pub fn encodes(&self) -> usize {
+        let mut n = 0;
+        self.each(|e| n += e.encode.active() as usize);
+        n
+    }
+
+    /// Wait until everything handed over is encoded.
+    #[cfg(test)]
+    fn settle(&self) {
+        self.each(|e| {
+            while e.waiting.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
     }
 }
 
@@ -711,7 +969,7 @@ mod tests {
         let mut audio_done = 0usize;
         // The encoder starts in the background: let it come up first, as it
         // does while a real capture warms up.
-        if live.enc.lock().unwrap().video.is_none() {
+        if live.main.encode.enc.lock().unwrap().video.is_none() {
             let mut buf = std::ptr::null_mut();
             unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
             let pb: objc2_core_foundation::CFRetained<CVPixelBuffer> =
@@ -733,6 +991,8 @@ mod tests {
                 CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
             }
             live.video(&pb, t, fps as u32);
+            // Much faster than real time: wait for the encoder.
+            live.settle();
             // Audio up to this frame's time, in `chunk`-sized pieces; a
             // 10 ms beep starts on every whole second.
             let until = ((i + 1) as f64 / fps as f64 * 48000.0) as usize;
@@ -848,18 +1108,22 @@ mod tests {
         let live = Live::new();
         let stopped = Arc::new(Mutex::new(vec![]));
         let tried = Mutex::new(vec![]);
-        let start = |url: &str| -> Result<Box<dyn Output>> {
+        let start = |url: &str| -> Result<(Box<dyn Output>, LiveConfig)> {
             tried.lock().unwrap().push(url.to_string());
             if platform(url) == Platform::YouTube {
                 anyhow::bail!("no stream key");
             }
-            Ok(Box::new(Probe(url.to_string(), stopped.clone())))
+            Ok((Box::new(Probe(url.to_string(), stopped.clone())), LiveConfig::default()))
         };
         let urls = ["rtmp://a/live".to_string(), destination_url("youtube"), "rtmp://c/live".to_string()];
         let name = |u: &String| destination_name(u);
         let e = live.add_outputs(&urls, name, |u| start(u)).unwrap_err();
         assert_eq!(format!("{e:#}"), "Could not go live on YouTube: no stream key");
         assert_eq!(*tried.lock().unwrap(), ["rtmp://a/live", "rtmps://a.rtmps.youtube.com:443/live2"]);
+        let settled = || live.stopping.lock().unwrap().iter().all(|h| h.is_finished());
+        while !settled() {
+            std::thread::yield_now();
+        }
         assert_eq!(*stopped.lock().unwrap(), ["rtmp://a/live"]);
         assert!(live.statuses().is_empty() && !live.active());
 
@@ -870,6 +1134,85 @@ mod tests {
         live.stop_all();
     }
 
+    /// Streams that want the same encode share one; another size or bitrate
+    /// gets its own, and it ends with its last stream. Each stream gets the
+    /// frames of its encode, and the replay buffer goes on through it all.
+    #[test]
+    fn platforms_get_their_own_encode() {
+        struct Sizes(Arc<Mutex<Vec<(usize, bool)>>>);
+        impl Output for Sizes {
+            fn packet(&mut self, p: &Packet, _f: &Formats) {
+                self.0.lock().unwrap().push(match p {
+                    Packet::Video(v) => (v.data.len(), true),
+                    Packet::Audio(a) => (a.data.len(), false),
+                });
+            }
+            fn status(&self) -> OutputStatus {
+                OutputStatus::default()
+            }
+            fn stop(&mut self) {}
+        }
+        let live = Live::new();
+        let cfg = |height: usize, bitrate| LiveConfig { width: height * 16 / 9, height, bitrate, keyframe_secs: 1.0, ..Default::default() };
+        live.set_config(cfg(360, 1_000_000));
+        live.set_replay(Some(15.0));
+        live.begin_session(true, false);
+        let got: Vec<_> = (0..3).map(|_| Arc::new(Mutex::new(vec![]))).collect();
+        let add = |i: usize, c| live.add_output(Box::new(Sizes(got[i].clone())), c);
+        let (a, b, c) = (add(0, cfg(360, 1_000_000)), add(1, cfg(180, 200_000)), add(2, cfg(180, 200_000)));
+        assert_eq!(live.encodes(), 2, "the first shares the replay buffer's, the others share one");
+        feed(&live, 2.0, 8000.0);
+        live.remove_output(b);
+        assert_eq!(live.encodes(), 2);
+        live.remove_output(c);
+        assert_eq!(live.encodes(), 1);
+        feed(&live, 2.0, 8002.0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let frames = |i: usize| got[i].lock().unwrap().iter().filter(|p| p.1).count();
+        assert!(frames(0) > 110, "{}", frames(0));
+        assert!((45..=62).contains(&frames(1)) && frames(1) == frames(2), "{} {}", frames(1), frames(2));
+        assert!(got[1].lock().unwrap().iter().any(|p| !p.1), "with audio");
+        assert!(live.replay_stats().unwrap().0 > 3.5, "{:?}", live.replay_stats());
+        live.remove_output(a);
+        assert!(live.active() && live.encodes() == 1, "the replay buffer goes on");
+        live.set_replay(None);
+        assert!(!live.active());
+    }
+
+    /// An encoder that falls behind never makes the capture wait.
+    #[test]
+    fn a_slow_encode_skips_frames_instead_of_blocking() {
+        use objc2_core_video::*;
+        /// Holds up its encode's thread, as VideoToolbox does when busy.
+        struct Slow;
+        impl Output for Slow {
+            fn packet(&mut self, _p: &Packet, _f: &Formats) {}
+            fn status(&self) -> OutputStatus {
+                OutputStatus::default()
+            }
+            fn take_keyframe_request(&mut self) -> bool {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                false
+            }
+            fn stop(&mut self) {}
+        }
+        let live = Live::new();
+        live.begin_session(true, false);
+        let id = live.add_output(Box::new(Slow), live.config());
+        let pool = make_pool(320, 180, PIX_BGRA);
+        let mut buf = std::ptr::null_mut();
+        unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
+        let pb: objc2_core_foundation::CFRetained<CVPixelBuffer> = unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+        let began = std::time::Instant::now();
+        for i in 0..60 {
+            live.video(&pb, 9000.0 + i as f64 / 60.0, 60);
+            live.audio(AudioKind::System, 9000.0 + i as f64 / 60.0, 48000.0, vec![[0.0; 2]; 800]);
+        }
+        assert!(began.elapsed().as_millis() < 100, "{:?}", began.elapsed());
+        assert!(live.main.skipped.load(Ordering::SeqCst) >= 50);
+        live.remove_output(id);
+    }
+
     /// Swapping capture sessions leaves a hole of a few hundred ms; the
     /// stream must stay continuous (repeated frame, silence).
     #[test]
@@ -877,7 +1220,7 @@ mod tests {
         let live = Live::new();
         live.set_config(LiveConfig { width: 640, height: 360, bitrate: 1_000_000, keyframe_secs: 1.0, ..Default::default() });
         let got = Arc::new(Mutex::new(vec![]));
-        live.add_output(Box::new(Collect(got.clone())));
+        live.add_output(Box::new(Collect(got.clone())), live.config());
         live.begin_session(true, false);
         feed(&live, 2.0, 7000.0);
         live.begin_session(true, false);

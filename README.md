@@ -5,7 +5,7 @@ to OBS for recording YouTube videos. It records the screen, system audio, microp
 into one `.mov` or `.mp4` that plays in QuickTime and imports into Final Cut, Premiere and
 DaVinci Resolve. It can also keep a **replay buffer** of the last seconds and **stream** over
 RTMP/RTMPS (YouTube, Twitch, Kick, X, any server) or WHIP (WebRTC) to as many destinations as you
-like at once, from one shared hardware encode, with or without recording.
+like at once, each at its platform's quality, with or without recording.
 
 It can also write the screen and the camera as **separate files** at the same time, in sync, to
 edit them apart later.
@@ -152,8 +152,12 @@ The **main window** contains:
     transform.
   - Camera: the webcam full frame.
 
-  While recording you can switch scenes live, provided the recording started with a camera
-  scene.
+  You can switch scenes live, also while recording. If the recording began without a camera, the
+  first camera scene starts it, which takes about a second.
+- **Cards** cover the picture in the stream, the recording and the preview, and turn your mic off:
+  **Starting soon** with a countdown, and **Be right back** (⇧⌘B from anywhere while streaming).
+  Click the card again to go back. Their words are yours to change. With **Go live behind a
+  card** a stream starts with Starting soon, so nobody sees your screen before you are ready.
 - **Camera adjustments** (with a camera scene), saved per camera:
   - Resolution: 720p (the default) or 1080p, the camera's closest landscape format.
   - Picture, applied by Rec: white balance in kelvin (5600 K keeps the camera's color, lower
@@ -209,9 +213,13 @@ The **main window** contains:
   duration, bitrate and dropped frames, or its reconnect state and last error. The LIVE badge
   reads LIVE 2/3 when only some of them are up.
 
-  One encode feeds every destination, so it fits all of their limits: YouTube with Twitch
-  streams 1080p H.264 at 6 Mb/s to both. The card shows the shared encode when more than one
-  destination is on.
+  Each platform gets the best it takes: YouTube its 4K HEVC while Twitch gets 1080p H.264 at 6
+  Mb/s. Destinations that want the same quality share one encode. The card says what each gets
+  and what your upload needs. **One encode for every platform**, in the settings, sends them all
+  the lowest quality among them, which is less work for the Mac.
+
+  While you are live you can turn a destination on or off without touching the others. With a
+  signed-in account the card also shows how many people are watching.
 
   **Sign in** to YouTube or Twitch and Rec fetches the stream key by itself, and sets the title
   you type at the top of the card, also while you are live. For YouTube, Rec makes the broadcast
@@ -331,11 +339,12 @@ frames, and pauses don't count.
 | `--test-pattern [--noise]` | | Synthetic source: the frame flashes white and the "system audio" beeps once a second, for self-tests and sync checks. Each frame also carries its capture time as a row of black and white blocks. |
 | `--test-camera[=letterbox]` | | A generated camera instead of the webcam (no Camera permission needed): 1280x720 at 30 fps, flashing white with the test pattern and carrying the same time code. `letterbox` sends a 720x1280 frame with a 16:9 picture and black bars, like a DJI Osmo Pocket 3 on a portrait format. |
 | `--replay SECS` | off | Keep the last 15–300 s of the live encode in memory; `rec-rs save-replay` writes them to an MP4 next to the output. |
-| `--stream DEST` | | Stream to `youtube`, `twitch`, `kick`, `x`, an `rtmp://`/`rtmps://` URL or a WHIP `http(s)://` URL. Repeatable: one encode feeds every destination. |
+| `--stream DEST` | | Stream to `youtube`, `twitch`, `kick`, `x`, an `rtmp://`/`rtmps://` URL or a WHIP `http(s)://` URL. Repeatable: each gets its platform's quality, and those that want the same share an encode. |
 | `--split MINUTES` | off | Start a new file every so many minutes of recording: `NAME.mov`, `NAME-part2.mov` and so on, with nothing lost between them. |
 | `--no-record` | | Write no file (replay buffer and/or streaming only). |
 | `--live-resolution` | `1080p` | Live encode bounding size: the frame keeps its shape and is never above the capture. |
-| `--stream-bitrate` | platform preset | Live video kb/s. By default the platform's recommendation for the size and frame rate: YouTube 2160p60 45 Mb/s H.264 or 35 HEVC (2160p30 35/25, 1440p 24/16, 1080p 12/10); Twitch at most 6 Mb/s and 1080p; Kick at most 8 Mb/s and 1080p; X H.264 up to 40 Mb/s; others like YouTube. With several destinations, the lowest bitrate and size among them. |
+| `--one-encode` | off | Stream one encode to every destination, at the lowest of their limits. |
+| `--stream-bitrate` | platform preset | Live video kb/s. By default the platform's recommendation for the size and frame rate: YouTube 2160p60 45 Mb/s H.264 or 35 HEVC (2160p30 35/25, 1440p 24/16, 1080p 12/10); Twitch at most 6 Mb/s and 1080p; Kick at most 8 Mb/s and 1080p; X H.264 up to 40 Mb/s; others like YouTube.  |
 | `--stream-codec` | `auto` | `auto` (HEVC when every destination is YouTube), `h264` or `hevc` (HEVC Main10 over enhanced RTMP or WHIP H.265; a server that refuses it gets H.264). |
 | `--keyframe` | `2` | Live keyframe interval in seconds (0.5–4). |
 | `--vbr` | CBR | Average bitrate instead of constant. |
@@ -360,13 +369,13 @@ Other commands:
 ```sh
 rec-rs stream-key youtube                         # once per destination; key goes to the Keychain
 rec-rs record --stream youtube --replay 60        # record, stream and keep a replay buffer
-rec-rs record --stream youtube --stream twitch --stream kick   # three platforms, one encode
+rec-rs record --stream youtube --stream twitch --stream kick   # three platforms at once
 rec-rs record --no-record --stream rtmp://localhost/live --stream http://localhost:8889/live/whip
 ```
 
-- **One encode.** Every composited frame goes once through a real-time VideoToolbox session,
-  together with its own audio mix (AAC; Opus for WHIP). The replay buffer and every stream share
-  it, and it keeps running while a recording is paused.
+- **One encode per quality.** Every composited frame goes through a real-time VideoToolbox session,
+  together with its own audio mix (AAC; Opus for WHIP). Streams that want the same quality share
+  one, the replay buffer uses the best, and they keep running while a recording is paused.
   - Video is H.264 High or HEVC Main10, with no B-frames, a keyframe every 2 s, and CBR or
     average bitrate. The bitstream carries BT.709 limited-range tags.
   - A live size smaller than the capture (record 4K, stream 1080p) is scaled with the same
@@ -446,8 +455,11 @@ A recording or a stream of many hours has to survive what happens on a Mac meanw
 - **The display sleeps.** Rec keeps it awake while recording or streaming.
 - **A mic or camera is unplugged.** In the app, another mic takes over, in the same track. Your
   own comes back when you plug it in again. A camera's picture freezes until it is back.
+- **The Mac is too busy to encode.** Each live encode runs on a thread of its own. One that falls
+  behind skips stream frames, which the card counts, and never holds up the recording.
 - **You're not looking at Rec.** A macOS notification with a sound says when a recording stops,
-  when a stream or the screen has been down for 5 seconds, and when it is back.
+  when a stream or the screen has been down for 5 seconds, and when it is back. It also says so when you talk
+  into a muted mic while live.
 - **Splitting** (`--split MINUTES`, or New file in the settings) starts `NAME-part2.mov`,
   `NAME-part3.mov` and so on. No frame is lost or repeated between them, and the audio is cut on
   the exact sample, so parts placed end to end play as one.
@@ -564,7 +576,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | Window capture | ✅ | ✅ |
 | Region / crop | ✅ crop filter | ✅ `--region` (CLI) |
 | Application capture (all windows of an app) | ✅ | ❌ |
-| Scenes | ✅ unlimited, free layout, transitions | ✅ three fixed scenes (screen, screen + cam, cam), switchable live, cut only |
+| Scenes | ✅ unlimited, free layout, transitions | ✅ three fixed scenes (screen, screen + cam, cam) and two cards (starting soon, be right back), switchable live, cut only |
 | Multiple displays/sources at once | ✅ | ❌ one screen source plus the webcam |
 | System audio | ✅ | ✅ |
 | Microphone | ✅ | ✅ |
@@ -583,7 +595,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | Screen scaling | GPU bilinear/bicubic/Lanczos | ✅ native capture, Metal Lanczos per plane (5K→4K VMAF 100 vs 90 for ScreenCaptureKit) |
 | Live preview | ✅ | ✅ |
 | Level meters | ✅ | ✅ peak with hold, after the fader |
-| Global hotkey | ✅ configurable | ✅ ⇧⌘R record, ⇧⌘S save replay (fixed) |
+| Global hotkey | ✅ configurable | ✅ ⇧⌘R record, ⇧⌘S save replay, ⇧⌘B be right back (fixed) |
 | Menu bar control | ❌ | ✅ menu bar item plus Dock app |
 | Headless CLI | ❌ (obs-cli via websocket) | ✅ `rec-rs record …`, `stop`, `pause`, `resume` |
 | Footprint | about 300 MB app | about 22 MB app; about 6% of one core at 4K60 screen-only, about 34% with the webcam overlay (see [PERFORMANCE.md](PERFORMANCE.md)) |
@@ -591,16 +603,15 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 
 ## Known gaps
 
-- **Scenes.** There are three fixed scenes with no free layout editor and no transitions. You
-  can only switch live into a camera scene if the recording started with the camera on.
+- **Scenes.** There are three fixed scenes and two cards, with no free layout editor and no
+  transitions.
 - **Capture sources.** There is no application capture or multi-display capture. Region capture
   is CLI-only.
 - **Missing features.** There are no audio filters, and the hotkeys aren't configurable.
 - **Streaming.** RTMP/RTMPS (with enhanced-RTMP HEVC) and WHIP only, with no SRT or
-  multitrack. Every destination gets the same encode, at the lowest limits among them, so
-  adding Twitch caps a 4K YouTube stream at 1080p. The live encode is never larger than the
-  recording size, so a 4K stream needs the 4K output setting. Changing the live encode settings
-  or the destinations needs streaming stopped. HEVC to YouTube was tested only against a local
+  multitrack. The live encode is never larger than the
+  recording size, so a 4K stream needs the 4K output setting. Changing the live encode settings needs
+  streaming stopped. HEVC to YouTube was tested only against a local
   server, not YouTube itself.
 - **8-bit SDR only.** HDR displays are tone-mapped by ScreenCaptureKit.
 - **Webcam overlay.** The overlay is burned into the composed video. To edit the camera apart,
@@ -626,6 +637,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/writer.rs` | AVAssetWriter sink, constant-frame-rate grid, pause timeline, track layout |
 | `src/screen.rs` | ScreenCaptureKit capture, displays and windows |
 | `src/capture.rs` | Keeps the screen source running: starts it again when macOS stops it |
+| `src/card.rs` | The cards that cover the picture |
 | `src/disk.rs` | Room on the disk: time left, warnings, stopping in time |
 | `src/awake.rs` | Keeps the display awake while recording or streaming |
 | `src/camera.rs` | Webcam (and its format) and AVCapture mic, device lists |
@@ -643,7 +655,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/synth.rs` | Test pattern with flash + beep, the generated test camera, and the time code both draw |
 | `src/scale.rs` | Native-resolution screen scaling (Metal Performance Shaders Lanczos, VideoToolbox fallback) |
 | `testdata/` | Test fixtures: a DJI Osmo Pocket 3's USB configuration descriptor |
-| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`) and the chat check that uses it (`chatcheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
+| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`) and the chat check that uses it (`chatcheck.py`), a whole stream checked from the servers' side (`golivecheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
 | `site/` | Download page: SvelteKit, deployed to Vercel (see [site/README.md](site/README.md)) |
 | `AGENTS.md`, `.agents/skills/` | Agent workflow, checks and skills from [michaelshimeles/skills](https://github.com/michaelshimeles/skills); `.claude/skills/` links to the same skills |
 | `analysis/OBS_ARCHITECTURE.md` | OBS study |

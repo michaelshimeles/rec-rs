@@ -49,11 +49,11 @@ Work from top to bottom. Each part ships as its own PR.
 
 ## 5. Easier to run a stream
 
-- [ ] Show viewer counts, and warn about a dropped stream or a muted mic.
-- [ ] Add "Starting soon" and "Be right back" scenes.
-- [ ] Switch to a camera scene during a recording that started without the camera.
-- [ ] Turn one destination on or off without stopping the others.
-- [ ] Give each platform its own quality, so Twitch doesn't lower YouTube's.
+- [x] Show viewer counts, and warn about a dropped stream or a muted mic.
+- [x] Add "Starting soon" and "Be right back" scenes.
+- [x] Switch to a camera scene during a recording that started without the camera.
+- [x] Turn one destination on or off without stopping the others.
+- [x] Give each platform its own quality, so Twitch doesn't lower YouTube's.
 
 ## Later
 

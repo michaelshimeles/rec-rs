@@ -181,6 +181,14 @@ pub struct Settings {
     /// The YouTube broadcast that is on, to go on with it if Rec quits
     /// before ending it.
     pub open_broadcast: Option<String>,
+    /// The words on the cards, and how long "Starting soon" counts down
+    /// (0 = it doesn't).
+    pub soon_title: String,
+    pub soon_minutes: u32,
+    pub back_title: String,
+    pub back_line: String,
+    /// Go live behind the "Starting soon" card.
+    pub start_with_card: bool,
     /// The chat window: over other apps, its text size, where replies go,
     /// and whether it was open.
     pub chat_on_top: bool,
@@ -189,6 +197,9 @@ pub struct Settings {
     pub chat_open: bool,
     /// Go Live also starts a recording, and Stop Streaming stops it.
     pub record_streams: bool,
+    /// One live encode for every destination, at the lowest of their
+    /// limits, instead of one for each quality.
+    pub stream_shared: bool,
     /// Live encode (replay buffer and streams).
     pub live_resolution: String,
     pub stream_bitrate_kbps: u32,
@@ -254,11 +265,17 @@ impl Default for Settings {
             stream_title: String::new(),
             youtube_visibility: Default::default(),
             open_broadcast: None,
+            soon_title: "Starting soon".into(),
+            soon_minutes: 5,
+            back_title: "Be right back".into(),
+            back_line: String::new(),
+            start_with_card: false,
             chat_on_top: true,
             chat_size: 14.0,
             chat_to: Default::default(),
             chat_open: false,
             record_streams: false,
+            stream_shared: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
             stream_bitrate_auto: true,
@@ -432,6 +449,11 @@ impl Settings {
             split_minutes: d.split_minutes,
             output_dir: d.output_dir.clone(),
             record_streams: d.record_streams,
+            soon_title: d.soon_title.clone(),
+            soon_minutes: d.soon_minutes,
+            back_title: d.back_title.clone(),
+            back_line: d.back_line.clone(),
+            start_with_card: d.start_with_card,
             chat_on_top: d.chat_on_top,
             chat_size: d.chat_size,
             chat_to: d.chat_to,
@@ -442,6 +464,7 @@ impl Settings {
             replay_enabled: d.replay_enabled,
             replay_secs: d.replay_secs,
             stream_dests: d.stream_dests.clone(),
+            stream_shared: d.stream_shared,
             live_resolution: d.live_resolution.clone(),
             stream_bitrate_kbps: d.stream_bitrate_kbps,
             stream_bitrate_auto: d.stream_bitrate_auto,
@@ -492,10 +515,33 @@ impl Settings {
         self.stream_targets().iter().map(StreamDest::url).collect()
     }
 
+    /// The encode for one destination: within its platform's limits, or
+    /// within everyone's when they share one.
+    pub fn live_config_for(&self, d: &StreamDest) -> crate::live::LiveConfig {
+        if self.stream_shared { self.shared_config() } else { self.config_within(&[d.platform()]) }
+    }
+
+    /// The one encode that suits every enabled destination.
+    fn shared_config(&self) -> crate::live::LiveConfig {
+        self.config_within(&self.stream_targets().iter().map(StreamDest::platform).collect::<Vec<_>>())
+    }
+
+    /// The replay buffer's encode: the best one the destinations get, so it
+    /// costs nothing extra while streaming.
+    pub fn live_config(&self) -> crate::live::LiveConfig {
+        let all = self.stream_targets().into_iter().map(|d| self.live_config_for(&d));
+        all.max_by_key(|c| (c.height, c.bitrate)).unwrap_or_else(|| self.config_within(&[]))
+    }
+
+    /// What the enabled destinations take to upload, in bits per second.
+    pub fn upload_rate(&self) -> u64 {
+        self.stream_targets().iter().map(|d| self.live_config_for(d)).map(|c| c.bitrate + c.audio_bitrate as u64).sum()
+    }
+
     /// The live encode these settings describe (sizes above the capture
     /// are clamped to it by the encoder): the limits, codec and recommended
-    /// bitrate that suit every enabled destination, unless set by hand.
-    pub fn live_config(&self) -> crate::live::LiveConfig {
+    /// bitrate that suit every one of `platforms`, unless set by hand.
+    fn config_within(&self, platforms: &[crate::live::Platform]) -> crate::live::LiveConfig {
         use crate::live::shared_preset;
         let height = match self.live_resolution.as_str() {
             "720p" => 720,
@@ -503,8 +549,7 @@ impl Settings {
             "4k" => 2160,
             _ => 1080,
         };
-        let platforms: Vec<_> = self.stream_targets().iter().map(StreamDest::platform).collect();
-        let (kbps, height, hevc) = shared_preset(&platforms, height, self.fps.min(60), &self.stream_codec);
+        let (kbps, height, hevc) = shared_preset(platforms, height, self.fps.min(60), &self.stream_codec);
         let bitrate = if self.stream_bitrate_auto { kbps } else { self.stream_bitrate_kbps.clamp(500, 80_000) };
         crate::live::LiveConfig {
             width: height * 16 / 9,
@@ -512,7 +557,7 @@ impl Settings {
             bitrate: bitrate as u64 * 1000,
             keyframe_secs: self.keyframe_secs.clamp(0.5, 4.0),
             cbr: self.stream_cbr,
-            audio_bitrate: crate::live::shared_audio_kbps(&platforms, self.stream_audio_kbps.clamp(64, 320)) * 1000,
+            audio_bitrate: crate::live::shared_audio_kbps(platforms, self.stream_audio_kbps.clamp(64, 320)) * 1000,
             hevc,
         }
     }
@@ -769,8 +814,9 @@ mod tests {
     }
 
     #[test]
-    fn live_encode_fits_every_enabled_destination() {
+    fn a_shared_live_encode_fits_every_enabled_destination() {
         let only = |ids: &[&str]| Settings {
+            stream_shared: true,
             fps: 60,
             live_resolution: "4k".into(),
             stream_dests: ids.iter().map(|id| StreamDest::new(id, true)).collect(),
@@ -785,6 +831,26 @@ mod tests {
         assert_eq!(c.audio_bitrate, 192_000);
         let c = only(&["youtube", "x"]).live_config();
         assert_eq!((c.height, c.bitrate, c.hevc, c.audio_bitrate), (2160, 40_000_000, false, 128_000));
+    }
+
+    /// Twitch's limits no longer reach YouTube.
+    #[test]
+    fn each_destination_gets_its_own_quality() {
+        let d = |id: &str| StreamDest::new(id, true);
+        let s = Settings { fps: 60, live_resolution: "4k".into(), stream_dests: vec![d("youtube"), d("twitch"), d("x")], ..Default::default() };
+        let of = |id: &str| {
+            let c = s.live_config_for(&d(id));
+            (c.height, c.bitrate / 1_000_000, c.hevc, c.audio_bitrate / 1000)
+        };
+        assert_eq!(of("youtube"), (2160, 35, true, 192));
+        assert_eq!(of("twitch"), (1080, 6, false, 192));
+        assert_eq!(of("x"), (2160, 40, false, 128));
+        assert_eq!(s.live_config(), s.live_config_for(&d("x")), "the replay buffer shares the best one");
+        assert_eq!(s.upload_rate(), 81_000_000 + 512_000);
+        // At 1080p YouTube and a custom server want the same codec-wise only
+        // with H.264 picked, and then they share an encode.
+        let s = Settings { stream_codec: "h264".into(), live_resolution: "1080p".into(), ..s };
+        assert_eq!(s.live_config_for(&d("youtube")), s.live_config_for(&d("rtmp://a/live")));
     }
 
     #[test]
