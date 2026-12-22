@@ -35,6 +35,10 @@ outside the synced checkout.
 - The demo and the feature cards are HTML and CSS that recreate the Rec window, not
   screenshots or video. The demo's timeline, cursor path, captions and sounds live in
   `src/lib/demo/script.ts`; its sounds are synthesized with Web Audio in `src/lib/demo/sound.ts`.
+- The tutorial's text is in `src/lib/tutorial/guides.ts`. `RecordClip.svelte` replays parts of the
+  demo's timeline zoomed in on the controls each step uses, and `StreamClip.svelte` draws the
+  Stream section of the sidebar. The steps describe the version people can download, so check
+  them against the app with each release.
 - The page uses the system fonts (SF Pro and SF Mono on a Mac) and makes no third-party
   requests in production.
 - `src/routes/+layout.ts` adds Vercel Web Analytics, which counts page views without cookies
