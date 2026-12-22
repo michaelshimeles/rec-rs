@@ -563,6 +563,14 @@ struct App {
     late_camera: Option<std::sync::mpsc::Receiver<Result<record::LateCamera>>>,
     viewers_at: Option<Instant>,
     preparing: Option<golive::Preparing>,
+    /// YouTube broadcasts that are being ended: never go on in one of them.
+    ending: Vec<String>,
+    /// Go Live put up the card that is on.
+    card_by_golive: bool,
+    /// The card that "Be right back" took the place of.
+    under_back: Option<Cover>,
+    /// Look for viewers more often until then.
+    viewers_soon: Instant,
 }
 
 /// Longest wait between attempts to start a capture that failed.
@@ -714,6 +722,10 @@ impl App {
             late_camera: None,
             viewers_at: None,
             preparing: None,
+            ending: vec![],
+            card_by_golive: false,
+            under_back: None,
+            viewers_soon: Instant::now(),
         }
     }
 
@@ -899,6 +911,11 @@ impl App {
         let mut warning = None;
         let count = crate::screen::displays().map(|d| d.len()).unwrap_or(0);
         if count > 0 && settings.window.is_none() && settings.display > count {
+            // Not while people are watching: the other display isn't what was
+            // picked to be seen.
+            if self.st.streaming() {
+                anyhow::bail!("display {} is not connected", settings.display);
+            }
             warning = Some(format!("Display {} not connected; using display 1", settings.display));
             settings.display = 1;
             eprintln!("rec: warning: {}", warning.as_deref().unwrap_or_default());
@@ -952,21 +969,19 @@ impl App {
         // A camera plugged in again is a new USB device: reopen its controls.
         self.st.uvc.detach();
         self.follow_devices();
-        let s = &self.st.settings;
-        let Some(sel) = s.mic.as_deref().filter(|_| s.mic_enabled) else { return };
-        if self.st.recording.is_some() || self.st.preview.is_none() {
-            return;
-        }
-        let want = Some(crate::camera::pick_mic(sel, s.mic_name.as_deref()).id);
-        if self.st.mic_in_use != want {
-            self.st.preview_settings = None;
-        }
     }
 
-    /// Keep a running recording's mic and camera going when one is unplugged
-    /// or comes back: another mic takes over, and the camera reopens.
+    /// Keep the running session's mic and camera going when one is unplugged
+    /// or comes back: another mic takes over, and the camera reopens. It
+    /// says so in a notification if someone is recording or streaming.
     fn follow_devices(&mut self) {
-        let Some(sess) = self.st.recording.as_mut() else { return };
+        let busy = self.st.recording.is_some() || self.st.streaming();
+        let tell = |title: &str, text: &str| {
+            if busy {
+                alerts::send(title, text);
+            }
+        };
+        let Some(sess) = self.st.recording.as_mut().or(self.st.preview.as_mut()) else { return };
         let s = &self.st.settings;
         if let Some(chosen) = self.st.mic_in_use.clone() {
             let there = |id: &str| self.st.mics.iter().any(|m| m.id == id);
@@ -979,22 +994,22 @@ impl App {
                 match sess.set_mic(want.as_deref()) {
                     Ok(()) => {
                         self.st.mic_device = want;
-                        self.st.notice = Some((format!("Recording {name} now"), Instant::now()));
+                        self.st.notice = Some((format!("Using {name} now"), Instant::now()));
                         if lost {
-                            alerts::send("Your microphone was disconnected", &format!("Rec is recording {name} instead."));
+                            tell("Your microphone was disconnected", &format!("Rec is using {name} instead."));
                         }
                     }
                     Err(e) => eprintln!("rec: {e:#}"),
                 }
             } else if want.is_none() && lost && self.st.mic_device.take().is_some() {
-                alerts::send("Your microphone was disconnected", "There is no other one, so the mic is silent until you connect it.");
+                tell("Your microphone was disconnected", "There is no other one, so the mic is silent until you connect it.");
             }
         }
         if let Some((id, name)) = sess.camera().map(|(i, n)| (i.to_string(), n.to_string())) {
             let there = self.st.cameras.iter().any(|c| c.id == id);
             if !there && !self.st.camera_away {
                 self.st.camera_away = true;
-                alerts::send(&format!("{name} was disconnected"), "The camera picture is frozen until you connect it again.");
+                tell(&format!("{name} was disconnected"), "The camera picture is frozen until you connect it again.");
             } else if there && self.st.camera_away {
                 match sess.reopen_camera() {
                     Ok(()) => {
@@ -1105,7 +1120,9 @@ impl App {
                 golive::start_x(&self.st.accounts, s.id, source, self.st.title_sent.clone(), self.st.settings.x_post, s.stopped.clone());
             }
         }
-        if self.viewers_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        // The first look comes too early for some: look more often at first.
+        let every = if Instant::now() < self.viewers_soon { 10 } else { 30 };
+        if self.viewers_at.is_some_and(|t| t.elapsed() < Duration::from_secs(every)) {
             return;
         }
         self.viewers_at = Some(Instant::now());
@@ -1125,10 +1142,6 @@ impl App {
                 }
             });
         }
-        // The first look comes too early for some: look again soon.
-        if self.st.streams.iter().all(|s| s.viewers.is_none()) {
-            self.viewers_at = Some(Instant::now() - Duration::from_secs(20));
-        }
     }
 
     /// Say it once when someone talks into a muted mic while live.
@@ -1146,6 +1159,8 @@ impl App {
     }
 
     fn cover(&mut self, c: Option<Cover>) {
+        self.card_by_golive = false;
+        self.under_back = None;
         self.st.cover = c;
         self.st.apply_card();
     }
@@ -1230,6 +1245,7 @@ impl App {
     /// Network failures later show in each one's status instead.
     fn toggle_stream(&mut self) {
         if self.st.streaming() {
+            self.cancel_preparing();
             for s in std::mem::take(&mut self.st.streams) {
                 self.end_stream(s);
             }
@@ -1242,9 +1258,8 @@ impl App {
             }
             return;
         }
-        if let Some(p) = self.preparing.take() {
-            p.cancel();
-            self.st.going_live = false;
+        if self.cancel_preparing() {
+            self.drop_golive_card();
             return;
         }
         let dests = self.st.settings.stream_targets();
@@ -1255,8 +1270,24 @@ impl App {
         self.st.title_sent = self.st.settings.stream_title.trim().into();
         if self.st.settings.start_with_card && self.st.cover.is_none() {
             self.cover(Some(self.st.soon()));
+            self.card_by_golive = true;
         }
         self.prepare(dests);
+    }
+
+    /// Give up on destinations that are being made ready. Returns whether
+    /// there were any.
+    fn cancel_preparing(&mut self) -> bool {
+        self.st.going_live = false;
+        self.preparing.take().inspect(|p| p.cancel()).is_some()
+    }
+
+    /// Go Live came to nothing: take its card down again, or it would cover
+    /// whatever is recorded next.
+    fn drop_golive_card(&mut self) {
+        if self.card_by_golive && !self.st.streaming() {
+            self.cover(None);
+        }
     }
 
     /// Get `dests` ready in the background; `finish_going_live` starts them.
@@ -1266,7 +1297,7 @@ impl App {
             dests,
             title: self.st.title_sent.clone(),
             visibility: s.youtube_visibility,
-            open_broadcast: s.open_broadcast.clone(),
+            open_broadcast: s.open_broadcast.clone().filter(|b| !self.ending.contains(b)),
         };
         self.preparing = Some(golive::Preparing::start(req, self.st.accounts.clone()));
         self.st.going_live = true;
@@ -1286,10 +1317,7 @@ impl App {
         }
         // One without a key waits for it (its row asks).
         let new: Vec<_> = want.into_iter().filter(|d| !self.st.streams.iter().any(|s| s.dest == *d) && self.st.can_stream_to(d)).collect();
-        if let Some(p) = self.preparing.take() {
-            p.cancel();
-            self.st.going_live = false;
-        }
+        self.cancel_preparing();
         if !new.is_empty() {
             self.prepare(new);
         }
@@ -1300,7 +1328,9 @@ impl App {
         s.stopped.store(true, Ordering::SeqCst);
         self.st.live.remove_output(s.id);
         if let Some(b) = s.broadcast {
-            golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
+            self.ending.push(b.id.clone());
+            // One from before a crash has a video, whatever this try did.
+            golive::end_broadcast(&self.st.accounts, b.id, s.was_live || b.resumed);
         }
         if let Some(b) = s.x_broadcast {
             golive::end_x(&self.st.accounts, b);
@@ -1326,6 +1356,7 @@ impl App {
         match started {
             Ok((ids, ready)) => {
                 self.st.streams.extend(std::iter::zip(ids, ready).map(|(id, r)| Stream::new(id, r)));
+                self.viewers_soon = Instant::now() + Duration::from_secs(90);
                 if let Some(b) = self.st.streams.iter().find_map(|s| s.broadcast.as_ref()) {
                     self.st.settings.open_broadcast = Some(b.id.clone());
                     let _ = self.st.settings.save();
@@ -1343,6 +1374,7 @@ impl App {
             }
             Err(e) => {
                 self.st.error = Some(format!("{e:#}"));
+                self.drop_golive_card();
                 // A switch turned on while live goes back off.
                 if !first {
                     let live: Vec<_> = self.st.streams.iter().map(|s| s.dest.clone()).collect();
@@ -1357,6 +1389,10 @@ impl App {
         for n in golive::notes() {
             match n {
                 golive::Note::Error(e) => self.st.error = Some(e),
+                golive::Note::Trouble(title, text) => {
+                    alerts::send(&title, &text);
+                    self.st.error = Some(text);
+                }
                 golive::Note::Notice(t) => self.st.notice = Some((t, Instant::now())),
                 golive::Note::Viewers(id, n) => {
                     if let Some(s) = self.st.streams.iter_mut().find(|s| s.id == id) {
@@ -1369,6 +1405,7 @@ impl App {
                     None => golive::end_x(&self.st.accounts, b),
                 },
                 golive::Note::BroadcastOver(id) => {
+                    self.ending.retain(|e| *e != id);
                     if self.st.settings.open_broadcast.as_deref() == Some(id.as_str()) {
                         self.st.settings.open_broadcast = None;
                         let _ = self.st.settings.save();
@@ -1565,6 +1602,7 @@ impl App {
         if let Some(s) = self.st.preview.take() {
             let _ = s.finish();
         }
+        self.cancel_preparing();
         self.st.live.stop_all();
         // End the broadcast now; it doesn't end by itself. If YouTube takes
         // too long, the next Go Live goes on in it.
@@ -1574,7 +1612,7 @@ impl App {
                 let _ = crate::accounts::x::end(&self.st.accounts, b);
             }
             if let Some(b) = s.broadcast {
-                let h = golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
+                let h = golive::end_broadcast(&self.st.accounts, b.id, s.was_live || b.resumed);
                 let end = Instant::now() + Duration::from_secs(5);
                 while !h.is_finished() && Instant::now() < end {
                     std::thread::sleep(Duration::from_millis(50));
@@ -1605,7 +1643,16 @@ impl App {
             Cmd::SaveReplay => self.save_replay(),
             Cmd::ToggleStream => self.toggle_stream(),
             Cmd::Cover(c) => self.cover(c),
-            Cmd::ToggleBack => self.cover(if self.st.cover.is_some() { None } else { Some(Cover::Back) }),
+            // It never uncovers what another card covers.
+            Cmd::ToggleBack if self.st.cover == Some(Cover::Back) => {
+                let under = self.under_back;
+                self.cover(under);
+            }
+            Cmd::ToggleBack => {
+                let under = self.st.cover;
+                self.cover(Some(Cover::Back));
+                self.under_back = under;
+            }
             Cmd::SyncStreams => self.sync_streams(),
             Cmd::UpdateTitle => self.update_title(),
             // Sparkle can't update a copy that needs moving: offer the move instead.
@@ -1703,9 +1750,11 @@ impl App {
         if by_user {
             // They want nothing of the screen to go out.
             self.halted = true;
+            self.cancel_preparing();
             for s in std::mem::take(&mut self.st.streams) {
                 self.end_stream(s);
             }
+            self.drop_golive_card();
         }
         if failed {
             let err = self.st.recording.as_ref().and_then(|s| s.error()).unwrap_or_default();
@@ -2330,6 +2379,61 @@ impl SelfTest {
                     push(Cmd::Quit);
                     self.step = 5;
                 }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=edges: going live and stopping at awkward moments,
+        // with the settings' two servers and a third (Kick) without a key.
+        // Each line says what should be true.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("edges") {
+            let say = |app: &App, what: &str, ok: bool| {
+                println!("selftest: {} {what} (streams={} going_live={} cover={:?} error={:?})", if ok { "ok" } else { "BAD" }, app.st.streams.len(), app.st.going_live, app.st.cover, app.st.error);
+            };
+            let kick = |app: &mut App, on: bool| app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "kick").for_each(|d| d.enabled = on);
+            let soon = |c: Option<Cover>| matches!(c, Some(Cover::Soon(_)));
+            if t < 2.0 + self.step as f64 * 1.5 {
+                return;
+            }
+            self.step += 1;
+            match self.step {
+                1 => {
+                    kick(app, true);
+                    push(Cmd::ToggleStream);
+                }
+                2 => {
+                    say(app, "a Go Live that fails leaves no card and no stream", app.st.cover.is_none() && !app.st.streaming() && app.st.error.is_some());
+                    kick(app, false);
+                    // Go Live, and Stop before it got anywhere.
+                    push(Cmd::ToggleStream);
+                    push(Cmd::ToggleStream);
+                }
+                3 => {
+                    say(app, "one that is cancelled does neither", app.st.cover.is_none() && !app.st.streaming() && !app.st.going_live);
+                    push(Cmd::ToggleStream);
+                }
+                4 => {
+                    say(app, "Go Live starts behind the card", soon(app.st.cover) && app.st.streams.len() == 2);
+                    push(Cmd::ToggleBack);
+                }
+                5 => {
+                    say(app, "the break shortcut covers the countdown", app.st.cover == Some(Cover::Back));
+                    push(Cmd::ToggleBack);
+                }
+                6 => {
+                    say(app, "and gives it back instead of the screen", soon(app.st.cover));
+                    app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = false);
+                    push(Cmd::SyncStreams);
+                }
+                7 => {
+                    say(app, "one platform goes, the other stays", app.st.streams.len() == 1);
+                    // On again, and Stop Streaming while it is getting ready.
+                    app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = true);
+                    push(Cmd::SyncStreams);
+                    push(Cmd::ToggleStream);
+                }
+                8 | 9 => say(app, "Stop Streaming stops the one that was coming, too", !app.st.streaming() && !app.st.going_live && app.st.cover.is_none()),
+                10 => push(Cmd::Quit),
                 _ => {}
             }
             return;

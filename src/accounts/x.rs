@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::http::{self, Response};
+use super::http::{self, Refused, Response};
 use super::{Accounts, Client, Service, Tokens, loopback};
 
 const ME: Service = Service::X;
@@ -78,10 +78,10 @@ fn call(a: &Accounts, method: &str, path: &str, body: Option<&Value>) -> Result<
 fn explain(r: Response) -> Result<Value> {
     match (r.status, r.json["type"].as_str().unwrap_or("")) {
         (403, t) if t.ends_with("client-forbidden") || t.ends_with("client-not-enrolled") => {
-            bail!("X hasn't given your app access to its Livestream API. Ask for it at developer.x.com, or sign out here and paste a key from Live Studio")
+            Err(Refused("X hasn't given your app access to its Livestream API. Ask for it at developer.x.com, or sign out here and paste a key from Live Studio".into()).into())
         }
-        (403, "about:blank") => bail!("X doesn't let this account go live. It may need X Premium"),
-        (402, _) => bail!("your X developer account has no credits left. Add some at console.x.com"),
+        (403, "about:blank") => Err(Refused("X doesn't let this account go live. It may need X Premium".into()).into()),
+        (402, _) => Err(Refused("your X developer account has no credits left. Add some at console.x.com".into()).into()),
         _ => r.ok().context("X"),
     }
 }
@@ -121,9 +121,10 @@ pub fn broadcast(a: &Accounts, source: &str, title: &str, post: bool, wanted: im
     }
     // X needs to have seen the video first, which takes it a few seconds.
     for _ in 0..30 {
-        let s = call(a, "GET", &format!("sources/{source}"), None)?;
-        if s["data"]["is_stream_active"] == true {
-            break;
+        match call(a, "GET", &format!("sources/{source}"), None) {
+            Ok(s) if s["data"]["is_stream_active"] == true => break,
+            Err(e) if e.downcast_ref::<Refused>().is_some() => return Err(e),
+            _ => {}
         }
         std::thread::sleep(Duration::from_secs(1));
         if !wanted() {

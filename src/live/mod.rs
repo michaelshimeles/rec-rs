@@ -300,20 +300,28 @@ impl Encode {
             self.made.lock().unwrap().take();
             e.creating = false;
         }
-        if e.video.as_ref().is_none_or(|v| v.cfg.fps != fps) {
+        if e.video.as_ref().is_some_and(|v| v.broken()) {
+            eprintln!("rec: the live video encoder stopped working; starting another");
+            e.video = None;
+        }
+        let vc = VideoConfig {
+            width: enc_size(&cfg, frame).0,
+            height: enc_size(&cfg, frame).1,
+            fps,
+            bitrate: cfg.bitrate,
+            keyframe_secs: cfg.keyframe_secs,
+            cbr: cfg.cbr,
+            hevc,
+        };
+        if e.video.as_ref().is_some_and(|v| v.cfg.fps == fps) {
+            // One that was started for settings from before came too late.
+            self.made.lock().unwrap().take();
+        } else {
             // Creating a hardware session takes ~100 ms: do it off the
             // capture path (frames until then are skipped).
             if !e.creating {
                 e.creating = true;
-                let vc = VideoConfig {
-                    width: enc_size(&cfg, frame).0,
-                    height: enc_size(&cfg, frame).1,
-                    fps,
-                    bitrate: cfg.bitrate,
-                    keyframe_secs: cfg.keyframe_secs,
-                    cbr: cfg.cbr,
-                    hevc,
-                };
+                let vc = vc.clone();
                 let hub = self.hub.clone();
                 let made = self.made.clone();
                 std::thread::spawn(move || {
@@ -323,7 +331,7 @@ impl Encode {
             }
             let ready = self.made.lock().unwrap().take();
             match ready {
-                Some(Ok(v)) if v.cfg.fps == fps && v.cfg.hevc == hevc => {
+                Some(Ok(v)) if v.cfg == vc => {
                     e.video = Some(v);
                     e.creating = false;
                 }

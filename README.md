@@ -455,8 +455,8 @@ A recording or a stream of many hours has to survive what happens on a Mac meanw
 
 - **The screen capture stops.** macOS ends a capture now and then, when a display is unplugged or
   goes to sleep for example. Rec starts it again, for as long as it takes. The file and the
-  streams hold the last picture meanwhile, with silence, so nothing ends and nothing shifts. If
-  you choose Stop Sharing in macOS's own menu, Rec saves the recording, ends the streams and
+  streams hold the last picture meanwhile, with silence, so nothing ends and nothing shifts. Rec
+  waits for the same display to come back and never shows another one instead. If you choose Stop Sharing in macOS's own menu, Rec saves the recording, ends the streams and
   doesn't start again by itself.
 - **The recording fails.** The streams carry on.
 - **The disk fills up.** Rec refuses to start with less than a minute of room, warns at 30 and 10

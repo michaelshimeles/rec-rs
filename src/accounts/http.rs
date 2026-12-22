@@ -29,10 +29,28 @@ pub struct Response {
     pub json: Value,
 }
 
+/// The API said no, and asking the same again won't change that (unlike a
+/// failed connection or a server in trouble).
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 impl Response {
-    /// The body, or the API's own words for what went wrong.
+    /// The body, or the API's own words for what went wrong (`Refused` if
+    /// it is for good).
     pub fn ok(self) -> Result<Value> {
-        if (200..300).contains(&self.status) { Ok(self.json) } else { Err(anyhow!("{}", self.message())) }
+        match self.status {
+            200..300 => Ok(self.json),
+            400..500 if !matches!(self.status, 408 | 409 | 425 | 429) => Err(Refused(self.message()).into()),
+            _ => Err(anyhow!("{}", self.message())),
+        }
     }
 
     pub fn message(&self) -> String {
@@ -194,5 +212,7 @@ mod tests {
         assert_eq!(r(400, r#"{"error": "invalid_grant"}"#).message(), "invalid_grant");
         assert_eq!(r(502, "<html>").message(), "the server answered 502");
         assert!(r(204, "").ok().is_ok());
+        let refused = |s| r(s, "").ok().unwrap_err().context("X").downcast_ref::<Refused>().is_some();
+        assert!(refused(400) && refused(404) && !refused(429) && !refused(503) && !refused(409));
     }
 }

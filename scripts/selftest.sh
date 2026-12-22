@@ -272,6 +272,23 @@ if command -v mediamtx >/dev/null; then
 else
   echo "SKIP  app-golive  (install mediamtx)"; skip=$((skip+1))
 fi
+# Going live and stopping at awkward moments never leaves a stream or a card
+# behind, or uncovers the screen.
+if command -v mediamtx >/dev/null; then
+  E="$OUT/edges"; mkdir -p "$E"; mediamtx_start "$E/mediamtx"
+  echo '{"scene": "screen", "mic_enabled": false, "start_with_card": true, "stream_dests": [{"dest": "youtube", "enabled": true, "server": "rtmp://127.0.0.1:19350/a"},
+    {"dest": "twitch", "enabled": true, "server": "rtmp://127.0.0.1:19350/b"}]}' >"$E/settings.json"
+  echo '{"rec-rs stream key/rtmp://127.0.0.1:19350/a": "k", "rec-rs stream key/rtmp://127.0.0.1:19350/b": "k"}' >"$E/secrets.json"
+  if REC_GUI_SELFTEST=edges REC_TEST_PATTERN=1 REC_GUI_BACKGROUND=1 REC_TEST_SECRETS="$E/secrets.json" REC_OUTPUT_DIR="$E" REC_SETTINGS="$E/settings.json" \
+       "$REC" gui >"$E/app.log" 2>&1 && ! grep -q 'selftest: BAD' "$E/app.log" && [ "$(grep -c 'selftest: ok' "$E/app.log")" = 8 ]; then
+    echo "PASS  app-edges  (8 awkward moments)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-edges  (see $E/app.log)"; fail=$((fail+1))
+  fi
+  mediamtx_stop
+else
+  echo "SKIP  app-edges  (install mediamtx)"; skip=$((skip+1))
+fi
 # Quit like the Dock does (-[NSApp terminate:]) mid-recording: the app must
 # finalize the file first. Screen only, no mic or camera.
 if [ "${1:-}" != "--no-screen" ] && has "screen recording"; then

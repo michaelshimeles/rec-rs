@@ -14,29 +14,34 @@ use crate::accounts::{Accounts, Service, http, quota, youtube as api};
 
 const ME: Service = Service::YouTube;
 
-/// How often to look for a broadcast when Rec didn't make one.
-const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// How often to look for a broadcast when Rec didn't make one: often at
+/// first, then rarely, because each look costs a unit.
+const LOOK_EVERY: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(180)];
+const LOOK_OFTEN: u32 = 20;
 
 pub fn run(a: &Accounts, sink: &Sink, stop: &AtomicBool, nudge: &Nudge, known: Option<String>) {
     let mut backoff = Backoff(0);
     let mut chat = known.clone();
     let mut page: Option<String> = None;
     let mut quiet = 0;
+    let mut looks = 0;
     while !stop.load(Ordering::SeqCst) && a.signed_in(ME) {
         let r = (|| -> Result<Duration> {
             if chat.is_none() {
                 chat = api::live_chat(a)?;
                 if chat.is_none() {
                     sink.status(ME, Status::NoStream);
-                    return Ok(LOOK_EVERY);
+                    looks += 1;
+                    return Ok(LOOK_EVERY[(looks > LOOK_OFTEN) as usize]);
                 }
+                looks = 0;
             }
             let end = connection(a, sink, stop, chat.as_deref().unwrap(), &mut page)?;
             if end.over {
                 // Look for the next broadcast, unless Rec makes them.
                 sink.status(ME, Status::NoStream);
                 (chat, page) = (known.clone(), None);
-                return Ok(LOOK_EVERY);
+                return Ok(LOOK_EVERY[0]);
             }
             quiet = if end.messages > 0 { 0 } else { quiet + 1 };
             Ok(Duration::from_secs_f64(quota::chat_wait(quiet)))
@@ -49,6 +54,10 @@ pub fn run(a: &Accounts, sink: &Sink, stop: &AtomicBool, nudge: &Nudge, known: O
             Err(e) => {
                 if stop.load(Ordering::SeqCst) {
                     return;
+                }
+                // The chat is over, or the page token too old: start afresh.
+                if e.downcast_ref::<http::Refused>().is_some() {
+                    (chat, page) = (known.clone(), None);
                 }
                 sink.status(ME, Status::Down(format!("{e:#}")));
                 if e.downcast_ref::<api::OutOfUnits>().is_some() { Duration::from_secs(600) } else { backoff.next() }

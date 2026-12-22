@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::accounts::{Accounts, Service, twitch, x, youtube};
+use crate::accounts::{Accounts, Service, http::Refused, twitch, x, youtube};
 use crate::settings::StreamDest;
 
 /// A destination with everything its output needs.
@@ -113,6 +113,8 @@ pub fn discard(a: &Accounts, ready: impl IntoIterator<Item = Ready>) {
 /// Background results for the main thread.
 pub enum Note {
     Error(String),
+    /// An error worth a notification: its title and text.
+    Trouble(String, String),
     Notice(String),
     /// People watching the stream with this output ID.
     Viewers(u64, Option<u64>),
@@ -159,12 +161,27 @@ pub fn end_broadcast(a: &Accounts, id: String, was_live: bool) -> std::thread::J
 pub fn start_x(a: &Accounts, id: u64, source: String, title: String, tell: bool, stopped: Arc<AtomicBool>) {
     let a = a.clone();
     std::thread::spawn(move || {
-        let r = x::broadcast(&a, &source, &title, tell, || !stopped.load(Ordering::SeqCst));
-        match (r, stopped.load(Ordering::SeqCst)) {
-            (Ok(b), true) => end_x(&a, b),
-            (Ok(b), false) => post(Note::XLive(id, b)),
-            (Err(_), true) => {}
-            (Err(e), false) => post(Note::Error(format!("Could not go live on X: {e:#}"))),
+        let over = || stopped.load(Ordering::SeqCst);
+        let mut told = false;
+        for wait in [5, 10, 20].into_iter().chain(std::iter::repeat(30)) {
+            let e = match x::broadcast(&a, &source, &title, tell, || !over()) {
+                Ok(b) if over() => return end_x(&a, b),
+                Ok(b) => return post(Note::XLive(id, b)),
+                Err(e) => e,
+            };
+            if over() {
+                return;
+            }
+            // Nobody sees the stream until this works, so say it, once.
+            let refused = e.downcast_ref::<Refused>().is_some();
+            if !std::mem::replace(&mut told, true) {
+                let next = if refused { "" } else { " Rec keeps trying." };
+                post(Note::Trouble("X isn't showing your stream".into(), format!("Could not go live on X: {e:#}.{next}")));
+            }
+            if refused {
+                return;
+            }
+            crate::util::sleep_unless_stopped(&stopped, Duration::from_secs(wait));
         }
     });
 }

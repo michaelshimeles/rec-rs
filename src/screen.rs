@@ -429,19 +429,11 @@ impl ScreenCapture {
                     if let Some(r) = region {
                         conf.setSourceRect(*r);
                     }
-                    match display_filter(&d.display, &cfg.hide) {
-                        Ok((filter, plan)) => {
-                            display_plan = Some((d.display.clone(), plan));
-                            filter
-                        }
-                        // Hidden windows must never show, not even at the start.
-                        Err(e) if !cfg.hide.is_empty() => return Err(e.context("listing the windows to hide")),
-                        Err(_) => SCContentFilter::initWithDisplay_excludingWindows(
-                            SCContentFilter::alloc(),
-                            &d.display,
-                            &NSArray::new(),
-                        ),
-                    }
+                    // Rec's own windows (the chat, say) and hidden ones must
+                    // never show, so there is no capture without this.
+                    let (filter, plan) = display_filter(&d.display, &cfg.hide).context("listing the windows to leave out")?;
+                    display_plan = Some((d.display.clone(), plan));
+                    filter
                 }
                 Target::Window(w) => {
                     SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &w.window)

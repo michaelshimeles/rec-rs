@@ -218,6 +218,7 @@ pub struct Camera {
     pub name: String,
     /// The device's unique ID.
     pub id: String,
+    device: Retained<AVCaptureDevice>,
     /// The picture size it was started for.
     pub resolution: CamResolution,
     /// When it started: auto-exposure and white balance settle over the
@@ -322,13 +323,19 @@ impl Camera {
                 eprintln!("rec: debug: camera {name}: picked {picked:?}; running {now}, preset {}", session.sessionPreset());
             }
             let id = dev.uniqueID().to_string();
-            Ok(Camera { session, out: delegate, _queue: queue, name, id, resolution: res, started: std::time::Instant::now() })
+            Ok(Camera { session, out: delegate, _queue: queue, name, id, device: dev, resolution: res, started: std::time::Instant::now() })
         }
     }
 
     fn make_delegate(shared: Arc<Shared>) -> Retained<CameraOutput> {
         let this = CameraOutput::alloc().set_ivars(CamIvars { shared: std::sync::Mutex::new(shared), bars: Default::default() });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Still plugged in. One that was unplugged and came back is a new
+    /// device, and this session never hears from it.
+    pub fn connected(&self) -> bool {
+        unsafe { self.device.isConnected() }
     }
 
     pub fn stop(&self) {

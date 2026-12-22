@@ -1395,11 +1395,15 @@ impl Sink {
         self.tend_parts(until);
         let half = 0.5 / self.fps as f64;
         loop {
-            self.change_part(until);
             let slot = self.next_slot;
             let slot_t = self.slot_ticks(slot) as f64 / TIMESCALE as f64;
             if slot_t > until {
                 break;
+            }
+            // Only for a frame that will be written: the last one may be the
+            // last of its part.
+            if self.pauses.offset_at(slot as f64).is_some() && self.limit.is_none_or(|l| self.out_slot < l) {
+                self.change_part(until);
             }
             // Encoder busy (e.g. a GPU load spike): retry this slot later
             // unless it is already too far behind.
@@ -1471,13 +1475,15 @@ impl Sink {
             // The scene, composed: for the composed file, the preview and the
             // live encode (only for those two with separate files alone).
             let compose = self.out.is_some() || self.sep.is_none() || want_preview || want_live;
+            let covered = self.card.is_some() && compose;
             let card = match &self.card {
                 Some(c) if compose => self.card_painter.get_or_insert_default().frame(c, slot_t, self.out_spec),
                 _ => None,
             };
             let frame: Option<CFRetained<CVPixelBuffer>> = if !compose {
                 None
-            } else if card.is_some() {
+            } else if covered {
+                // Without a card to show, nothing: never what it covers.
                 card
             } else if self.compositor.is_some() {
                 let Some(buf) = self.new_output_buffer() else {
@@ -1967,7 +1973,7 @@ mod tests {
 
     /// A recording with system audio and a mic, fed `len` seconds from
     /// t = 1000 s; `each` runs before every frame.
-    fn long_take(path: &std::path::Path, len: i64, split: Option<f64>, mut mic: impl FnMut(f64) -> Option<bool>) -> super::Stats {
+    fn long_take(path: &std::path::Path, len: i64, split: Option<f64>, limit: Option<f64>, mut mic: impl FnMut(f64) -> Option<bool>) -> super::Stats {
         use super::*;
         let v = VideoSpec { width: 64, height: 36, fps: 30, codec: Codec::H264, bitrate: 1_000_000, pixel_format: crate::util::PIX_BGRA };
         let vols = [Volume { db: 0.0, muted: false }; 2];
@@ -1975,6 +1981,7 @@ mod tests {
         if let Some(every) = split {
             s.split_every(every, path, &v, AudioLayout::Both);
         }
+        s.limit_secs(limit);
         for i in 0..len * 30 {
             let t = 1000.0 + i as f64 / 30.0;
             s.push_screen(unsafe { CMTime::new(1000 * 30 + i, 30) }, frame(64, 36));
@@ -2019,7 +2026,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec-split-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("t.mov");
-        let st = long_take(&base, 10, Some(4.0), |_| Some(false));
+        let st = long_take(&base, 10, Some(4.0), None, |_| Some(false));
         let names: Vec<String> = st.files.iter().map(|f| super::file_name(f)).collect();
         assert_eq!(names, ["t.mov", "t-part2.mov", "t-part3.mov"]);
         assert_eq!((st.video_frames_out, st.video_drops, st.audio_drops), (300, 0, 0));
@@ -2036,6 +2043,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `--split 30 -t 3600`: two parts, and no third one without a frame.
+    #[test]
+    fn a_length_that_fills_its_parts_adds_no_empty_one() {
+        let dir = std::env::temp_dir().join(format!("rec-splitlen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // It runs on a little after the last frame, as a recording does.
+        let st = long_take(&dir.join("t.mov"), 7, Some(3.0), Some(6.0), |_| Some(false));
+        let got: Vec<_> = st.files.iter().map(|f| (super::file_name(f), lengths(f).0)).collect();
+        assert_eq!(got, [("t.mov".to_string(), 90), ("t-part2.mov".to_string(), 90)]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A mic that goes away leaves silence, and another one with a different
     /// format takes over: every track still lasts as long as the picture.
     #[test]
@@ -2043,7 +2063,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec-mics-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mov");
-        let st = long_take(&path, 9, None, |t| match t {
+        let st = long_take(&path, 9, None, None, |t| match t {
             t if t < 2.0 => Some(false),
             t if t < 7.0 => None,
             _ => Some(true),

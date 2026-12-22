@@ -73,7 +73,11 @@ impl Painter {
         let pool = make_pool(w, h, format);
         let mut buf = std::ptr::null_mut();
         unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
-        let out: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(buf)?) };
+        let Some(buf) = std::ptr::NonNull::new(buf) else {
+            // No memory for a new one: the last card, if it fits.
+            return self.last.as_ref().filter(|l| l.2 == shape).map(|l| l.3.0.clone());
+        };
+        let out: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(buf) };
         if format != PIX_BGRA {
             crate::scale::tag_bt709(&out);
         }

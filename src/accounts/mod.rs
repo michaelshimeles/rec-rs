@@ -137,6 +137,9 @@ struct Slot {
     /// Held while tokens are read or renewed: Twitch's refresh tokens work
     /// once, so two threads must not both use one.
     tokens: Mutex<Option<Tokens>>,
+    /// The channel's ID and name, apart: `tokens` can be held for as long
+    /// as a renewal takes, and the UI asks for this all the time.
+    channel: Mutex<Option<(String, String)>>,
     /// Counts sign-in attempts: a newer one, or Cancel, ends an older one.
     attempt: Mutex<u64>,
 }
@@ -173,8 +176,13 @@ impl Accounts {
             (None, Some(_)) => State::SignedOut,
             (_, None) => State::NoClient,
         };
-        *self.slot(s).tokens.lock().unwrap() = saved;
+        self.keep(s, saved);
         self.set(s, state);
+    }
+
+    fn keep(&self, s: Service, t: Option<Tokens>) {
+        *self.slot(s).channel.lock().unwrap() = t.as_ref().map(|t| (t.user.clone(), t.name.clone()));
+        *self.slot(s).tokens.lock().unwrap() = t;
     }
 
     fn set(&self, s: Service, state: State) {
@@ -202,7 +210,8 @@ impl Accounts {
     /// Use another app registration (None: the built-in one, if any). It
     /// signs out, since tokens belong to the app they were given to.
     pub fn set_client(&self, s: Service, client: Option<Client>) -> Result<()> {
-        self.sign_out(s);
+        let attempt = self.new_attempt(s);
+        self.forget(s, attempt);
         let name = format!("{} app", s.id());
         match client {
             Some(c) => keychain::write(keychain::ACCOUNT, &name, &serde_json::to_string(&c)?)?,
@@ -266,23 +275,38 @@ impl Accounts {
     fn save(&self, s: Service, t: Tokens) -> Result<String> {
         keychain::write(keychain::ACCOUNT, s.id(), &serde_json::to_string(&t)?)?;
         let name = t.name.clone();
-        *self.slot(s).tokens.lock().unwrap() = Some(t);
+        self.keep(s, Some(t));
         Ok(name)
     }
 
+    /// Signed out at once for the UI and the feeds; the tokens go as soon as
+    /// nothing is using them.
     pub fn sign_out(&self, s: Service) {
-        self.new_attempt(s);
+        let attempt = self.new_attempt(s);
         self.set_error(s, None);
-        let old = self.slot(s).tokens.lock().unwrap().take();
+        self.set(s, State::SignedOut);
+        *self.slot(s).channel.lock().unwrap() = None;
+        let me = self.clone();
+        std::thread::spawn(move || me.forget(s, attempt));
+    }
+
+    fn forget(&self, s: Service, attempt: u64) {
+        let mut slot = self.slot(s).tokens.lock().unwrap();
+        // Signed in again meanwhile.
+        if !self.current(s, attempt) {
+            return;
+        }
+        let old = slot.take();
         let _ = keychain::remove(keychain::ACCOUNT, s.id());
-        self.set(s, if Client::load(s).is_some() { State::SignedOut } else { State::NoClient });
+        drop(slot);
         // Tell the platform too, so the tokens stop working.
         if let (Some(t), Ok(c)) = (old, self.client(s)) {
+            let last = if t.refresh.is_empty() { t.access.clone() } else { t.refresh.clone() };
             std::thread::spawn(move || {
                 let _ = match s {
                     Service::Twitch => twitch::revoke(&c, &t.access),
-                    Service::YouTube => youtube::revoke(if t.refresh.is_empty() { &t.access } else { &t.refresh }),
-                    Service::X => x::revoke(&c, if t.refresh.is_empty() { &t.access } else { &t.refresh }),
+                    Service::YouTube => youtube::revoke(&last),
+                    Service::X => x::revoke(&c, &last),
                 };
             });
         }
@@ -295,7 +319,7 @@ impl Accounts {
 
     /// The channel's ID and name.
     pub fn channel(&self, s: Service) -> Option<(String, String)> {
-        self.slot(s).tokens.lock().unwrap().as_ref().map(|t| (t.user.clone(), t.name.clone()))
+        self.slot(s).channel.lock().unwrap().clone()
     }
 
     /// A working access token, renewed if it is about to end (or if it is
@@ -316,6 +340,7 @@ impl Accounts {
         if matches!(r.status, 400 | 401) {
             *slot = None;
             drop(slot);
+            *self.slot(s).channel.lock().unwrap() = None;
             let _ = keychain::remove(keychain::ACCOUNT, s.id());
             self.set(s, State::SignedOut);
             let e = format!("your {} sign-in ended ({}). Sign in again", s.name(), r.message());

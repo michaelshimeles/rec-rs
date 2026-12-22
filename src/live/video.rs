@@ -70,6 +70,8 @@ pub struct VideoEncoder {
     /// Owned by the session's output callback (refcon).
     sink: *mut OnPacket,
     force_key: bool,
+    /// Frames in a row that the session refused.
+    refused: u32,
 }
 
 unsafe impl Send for VideoEncoder {}
@@ -179,7 +181,7 @@ impl VideoEncoder {
             }
             VTCompressionSession::prepare_to_encode_frames(&session);
         }
-        Ok(VideoEncoder { session, cfg, sink, force_key: true })
+        Ok(VideoEncoder { session, cfg, sink, force_key: true, refused: 0 })
     }
 
     /// Ask for a keyframe on the next frame (new stream viewer, reconnect).
@@ -211,7 +213,16 @@ impl VideoEncoder {
         };
         if st != 0 {
             drop(unsafe { Box::from_raw(keep) });
+            self.refused += 1;
+        } else {
+            self.refused = 0;
         }
+    }
+
+    /// The session is dead (macOS invalidates it when the Mac sleeps, or its
+    /// service restarts) and another one has to take over.
+    pub fn broken(&self) -> bool {
+        self.refused > 5
     }
 
     /// Emit everything still inside the encoder.

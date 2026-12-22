@@ -60,6 +60,8 @@ struct Inner {
 struct Lost {
     why: String,
     since: Instant,
+    /// It stopped once more while it was being started again.
+    again: bool,
 }
 
 /// Waits between attempts to start the source again; the last one repeats.
@@ -87,7 +89,12 @@ impl Capture {
         let weak = Arc::downgrade(&inner);
         shared.on_interrupted(move |why| {
             if let Some(i) = weak.upgrade() {
-                i.lost.lock().unwrap().get_or_insert_with(|| Lost { why, since: Instant::now() });
+                let mut lost = i.lost.lock().unwrap();
+                match &mut *lost {
+                    Some(l) => l.again = true,
+                    None => *lost = Some(Lost { why, since: Instant::now(), again: false }),
+                }
+                drop(lost);
                 i.wake.notify_all();
             }
         });
@@ -178,10 +185,22 @@ impl Inner {
             if self.stopped() {
                 return;
             }
+            // The old source is stopped: from here on, a stop is the new one's.
+            if let Some(l) = &mut *self.lost.lock().unwrap() {
+                l.again = false;
+            }
             match objc2::rc::autoreleasepool(|_| self.attempt()) {
                 Ok(s) => {
+                    let mut lost = self.lost.lock().unwrap();
+                    if lost.as_ref().is_some_and(|l| l.again) {
+                        // It came up and went down again already.
+                        drop(lost);
+                        let _ = s.stop();
+                        continue;
+                    }
                     *self.source.lock().unwrap() = Some(s);
-                    *self.lost.lock().unwrap() = None;
+                    *lost = None;
+                    drop(lost);
                     eprintln!("rec: screen capture is back after {:.1} s", began.elapsed().as_secs_f64());
                     return;
                 }
@@ -212,8 +231,10 @@ impl Inner {
                 Target::Window(w) => Target::Window(screen::find_window(&w.id.to_string())?),
                 Target::Display(d, region) => {
                     let mut displays = screen::displays()?;
-                    let Some(i) = displays.iter().position(|x| x.id == d.id).or(Some(0)).filter(|&i| i < displays.len()) else {
-                        bail!("no display is connected or awake");
+                    // Never another display: its contents weren't chosen to
+                    // be seen.
+                    let Some(i) = displays.iter().position(|x| x.id == d.id) else {
+                        bail!("the display is not connected or not awake");
                     };
                     Target::Display(displays.swap_remove(i), *region)
                 }
@@ -248,6 +269,13 @@ mod tests {
         assert!(c.interruption().unwrap().0.contains("screen capture stopped"));
         wait_for("the restart", 3.0, || c.interruption().is_none());
         assert!(!shared.stop.load(Ordering::SeqCst), "the session keeps running");
+        // Down again and again: it still ends up running.
+        for _ in 0..3 {
+            crate::synth::interrupt();
+            std::thread::sleep(Duration::from_millis(210));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        wait_for("the last restart", 3.0, || c.interruption().is_none());
         c.stop().unwrap();
     }
 }

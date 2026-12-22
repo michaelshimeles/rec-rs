@@ -456,7 +456,7 @@ impl Session {
         if let Some(sel) = &o.webcam {
             // The same camera at the same size keeps running; anything else
             // is stopped first, so the camera can switch formats.
-            let reuse = cam.take_if(|c| c.resolution == o.cam_resolution && Camera::resolve(sel.as_deref()).is_ok_and(|id| id == c.id));
+            let reuse = cam.take_if(|c| c.connected() && c.resolution == o.cam_resolution && Camera::resolve(sel.as_deref()).is_ok_and(|id| id == c.id));
             if reuse.is_none()
                 && let Some(c) = cam.take()
             {

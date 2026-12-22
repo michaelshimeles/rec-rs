@@ -254,7 +254,7 @@ pub fn stream(a: &Accounts, url: &str) -> Result<ureq::http::Response<ureq::Body
         // Streamed errors come in an array.
         let r = Response { status, json: if json.is_array() { json[0].clone() } else { json } };
         check_units(&r)?;
-        bail!("YouTube chat: {}", r.message());
+        r.ok().context("YouTube chat")?;
     }
     unreachable!()
 }
