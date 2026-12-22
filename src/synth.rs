@@ -171,9 +171,50 @@ unsafe fn fill_code_bgra(base: *mut u8, stride: usize, at: (usize, usize), size:
     });
 }
 
+/// Self-test hook: the running pattern stops with an error, as
+/// ScreenCaptureKit's stream does when macOS ends it. One stop per request.
+static INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+pub fn interrupt() {
+    INTERRUPT.store(true, Ordering::SeqCst);
+}
+
+/// Tests that interrupt a pattern take turns.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The generated microphone is "unplugged" and another one takes over: a
+/// different tone, sample rate, channel count and sample format.
+static OTHER_MIC: AtomicBool = AtomicBool::new(false);
+
+pub fn switch_mic() {
+    OTHER_MIC.store(true, Ordering::SeqCst);
+}
+
+/// Tones of the generated microphones: the first one and the one that
+/// takes over.
+pub const MIC_HZ: [f64; 2] = [440.0, 660.0];
+
+/// 10 ms of the generated microphone from `t` (host seconds): 44.1 kHz mono
+/// 16-bit, or 48 kHz stereo float for the one that takes over.
+pub fn mic_buffer(t: f64, other: bool) -> Option<CFRetained<objc2_core_media::CMSampleBuffer>> {
+    let (rate, hz) = if other { (48000.0, MIC_HZ[1]) } else { (44100.0, MIC_HZ[0]) };
+    let n = (rate / 100.0) as usize;
+    let first = (t * rate).round() as i64;
+    let tone: Vec<f32> = (0..n as i64).map(|i| 0.25 * (std::f64::consts::TAU * hz * ((first + i) as f64 / rate)).sin() as f32).collect();
+    let pts = unsafe { objc2_core_media::CMTime::new(first, rate as i32) };
+    if other {
+        crate::mixer::pcm_buffer(&crate::mixer::stereo_format(), tone.iter().flat_map(|&v| [v, v]).collect(), pts)
+    } else {
+        crate::mixer::mono_i16_buffer(rate, &tone, pts)
+    }
+}
+
 impl Synth {
     /// `audio`: also generate system audio with a beep on every flash.
-    pub fn start(w: usize, h: usize, fps: u32, pix: u32, noise: bool, audio: bool, shared: Arc<Shared>) -> Synth {
+    /// `mic`: also generate a microphone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(w: usize, h: usize, fps: u32, pix: u32, noise: bool, audio: bool, mic: bool, shared: Arc<Shared>) -> Synth {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let pool = SendBox(make_pool(w, h, pix));
@@ -181,6 +222,26 @@ impl Synth {
         // stamped exactly start + k seconds.
         let start = secs(host_now()).ceil();
         let mut threads = vec![];
+        if mic {
+            let (stop3, shared3) = (stop.clone(), shared.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut k = 0i64;
+                while !stop3.load(Ordering::SeqCst) {
+                    let t = start + k as f64 / 100.0;
+                    let ready = t + 0.01;
+                    let now = secs(host_now());
+                    if ready > now {
+                        std::thread::sleep(Duration::from_secs_f64(ready - now));
+                    }
+                    objc2::rc::autoreleasepool(|_| {
+                        if let Some(sb) = mic_buffer(t, OTHER_MIC.load(Ordering::SeqCst)) {
+                            shared3.with(|s| s.push_audio(crate::writer::AudioKind::Mic, &sb));
+                        }
+                    });
+                    k += 1;
+                }
+            }));
+        }
         if audio {
             let (stop3, shared3) = (stop.clone(), shared.clone());
             threads.push(std::thread::spawn(move || {
@@ -215,7 +276,14 @@ impl Synth {
             let mut rng = Rng(0x9e3779b97f4a7c15);
             let period = 1.0 / fps as f64;
             let mut n = 0u64;
+            // Self-test hook: also stop by itself every this many seconds.
+            let every: u64 = std::env::var("REC_SYNTH_INTERRUPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             while !stop2.load(Ordering::SeqCst) {
+                if INTERRUPT.swap(false, Ordering::SeqCst) || (every > 0 && n >= every * fps as u64) {
+                    stop2.store(true, Ordering::SeqCst);
+                    shared.interrupted("screen capture stopped: interrupted by the self-test".into());
+                    break;
+                }
                 let due = start + n as f64 * period;
                 let now = secs(host_now());
                 if due > now {

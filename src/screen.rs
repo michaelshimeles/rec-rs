@@ -1,5 +1,6 @@
 //! ScreenCaptureKit: display video, system audio, and microphone.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
@@ -327,6 +328,10 @@ pub struct ScreenConfig {
     pub mic: Option<Option<String>>,
 }
 
+// SAFETY: ScreenCaptureKit's display and window objects are immutable
+// descriptions, and `capture` only touches the config under its lock.
+unsafe impl Send for ScreenConfig {}
+
 pub struct Ivars {
     shared: Arc<Shared>,
 }
@@ -349,8 +354,14 @@ define_class!(
     unsafe impl SCStreamDelegate for ScreenOutput {
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-            let msg = format!("screen capture stopped: {} [{} {}]", error.localizedDescription(), error.domain(), error.code());
-            self.ivars().shared.fail(msg);
+            let shared = &self.ivars().shared;
+            if error.code() == SCStreamErrorCode::UserStopped.0 {
+                // Stop Sharing in macOS's menu: it stays stopped.
+                shared.stopped_by_user.store(true, Ordering::SeqCst);
+                shared.fail("screen sharing was stopped from the menu bar".into());
+                return;
+            }
+            shared.interrupted(format!("screen capture stopped: {} [{} {}]", error.localizedDescription(), error.domain(), error.code()));
         }
     }
 );
@@ -399,6 +410,7 @@ fn frame_complete(sb: &CMSampleBuffer) -> bool {
 
 pub struct ScreenCapture {
     stream: Retained<SCStream>,
+    conf: Retained<SCStreamConfiguration>,
     _output: Retained<ScreenOutput>,
     _queues: Vec<dispatch2::DispatchRetained<DispatchQueue>>,
     /// Display captures only.
@@ -498,7 +510,7 @@ impl ScreenCapture {
                     .expect("spawn the hidden-windows thread");
                 (h, thread)
             });
-            Ok(ScreenCapture { stream, _output: output, _queues: vec![vq, aq, mq], hider })
+            Ok(ScreenCapture { stream, conf, _output: output, _queues: vec![vq, aq, mq], hider })
         }
     }
 
@@ -507,6 +519,15 @@ impl ScreenCapture {
     pub fn set_hide(&self, hide: Hide) {
         if let Some((h, _)) = &self.hider {
             h.set(hide);
+        }
+    }
+
+    /// Record another microphone (None = the system default) without a
+    /// restart.
+    pub fn set_mic(&self, id: Option<&str>) -> Result<()> {
+        unsafe {
+            self.conf.setMicrophoneCaptureDeviceID(id.map(NSString::from_str).as_deref());
+            wait_err(|b| self.stream.updateConfiguration_completionHandler(&self.conf, Some(b))).context("switching the microphone")
         }
     }
 

@@ -195,6 +195,8 @@ The **main window** contains:
   keeps the usual video of the scene as well. The preview, the replay buffer and streams still
   show the scene.
 - **Reveal Last** and **Open Folder**. Reveal Last selects every file of the recording.
+- **Space for**, in the Output card: how long you can record before the disk is full, at the
+  current settings. It counts the bitrate as set, and a quiet screen uses less.
 - **Replay buffer**: keep the last 15–300 s (default 60) in memory, shown with its memory use.
   **Save Replay** or **⇧⌘S** from anywhere writes it to an MP4 in the output folder without
   stopping anything. ⇧⌘S is only taken while the buffer is on, because it is Save As in most
@@ -211,6 +213,8 @@ The **main window** contains:
   streams 1080p H.264 at 6 Mb/s to both. The card shows the shared encode when more than one
   destination is on.
 
+  **Record when I go live** starts a recording with the stream, and Stop Streaming saves it.
+
   The replay buffer and the stream run with or without a recording. Starting or stopping a
   recording, or closing the window, doesn't interrupt them: the capture keeps running for them
   and short gaps while the app swaps capture sessions are bridged (the last frame repeats,
@@ -220,6 +224,8 @@ The **settings window** (⌘, or the Settings… button) covers:
 
 - Output folder and container (`.mov` or `.mp4`), and the files a recording writes: one video of
   the scene, the screen and the camera separately, or both.
+- **New file**: one file, or a new one every 30 minutes, hour, 2 hours or 4 hours. See
+  [Long recordings and streams](#long-recordings-and-streams).
 - Resolution: 720p, 1080p, 1440p, 4K or native. The frame always has the shape of the display
   or window (4K of a 16:10 display is 3456x2160): no black bars, nothing cropped.
 - Frame rate, codec (auto, H.264, HEVC, ProRes) and bitrate.
@@ -313,6 +319,7 @@ frames, and pauses don't count.
 | `--test-camera[=letterbox]` | | A generated camera instead of the webcam (no Camera permission needed): 1280x720 at 30 fps, flashing white with the test pattern and carrying the same time code. `letterbox` sends a 720x1280 frame with a 16:9 picture and black bars, like a DJI Osmo Pocket 3 on a portrait format. |
 | `--replay SECS` | off | Keep the last 15–300 s of the live encode in memory; `rec-rs save-replay` writes them to an MP4 next to the output. |
 | `--stream DEST` | | Stream to `youtube`, `twitch`, `kick`, an `rtmp://`/`rtmps://` URL or a WHIP `http(s)://` URL. Repeatable: one encode feeds every destination. |
+| `--split MINUTES` | off | Start a new file every so many minutes of recording: `NAME.mov`, `NAME-part2.mov` and so on, with nothing lost between them. |
 | `--no-record` | | Write no file (replay buffer and/or streaming only). |
 | `--live-resolution` | `1080p` | Live encode bounding size: the frame keeps its shape and is never above the capture. |
 | `--stream-bitrate` | platform preset | Live video kb/s. By default the platform's recommendation for the size and frame rate: YouTube 2160p60 45 Mb/s H.264 or 35 HEVC (2160p30 35/25, 1440p 24/16, 1080p 12/10); Twitch at most 6 Mb/s and 1080p; Kick at most 8 Mb/s and 1080p; others like YouTube. With several destinations, the lowest bitrate and size among them. |
@@ -370,6 +377,30 @@ rec-rs record --no-record --stream rtmp://localhost/live --stream http://localho
   and a WHIP endpoint at once and keeps all three across a window close and a recording.
   `scripts/selftest.sh` runs these checks when `mediamtx` is installed. YouTube, Twitch and
   Kick use the same RTMPS path but were not streamed to in testing.
+
+### Long recordings and streams
+
+A recording or a stream of many hours has to survive what happens on a Mac meanwhile.
+
+- **The screen capture stops.** macOS ends a capture now and then, when a display is unplugged or
+  goes to sleep for example. Rec starts it again, for as long as it takes. The file and the
+  streams hold the last picture meanwhile, with silence, so nothing ends and nothing shifts. If
+  you choose Stop Sharing in macOS's own menu, Rec saves the recording, ends the streams and
+  doesn't start again by itself.
+- **The recording fails.** The streams carry on.
+- **The disk fills up.** Rec refuses to start with less than a minute of room, warns at 30 and 10
+  minutes left, and stops while there is still 1 GB, so the file is saved.
+- **The display sleeps.** Rec keeps it awake while recording or streaming.
+- **A mic or camera is unplugged.** In the app, another mic takes over, in the same track. Your
+  own comes back when you plug it in again. A camera's picture freezes until it is back.
+- **You're not looking at Rec.** A macOS notification with a sound says when a recording stops,
+  when a stream or the screen has been down for 5 seconds, and when it is back.
+- **Splitting** (`--split MINUTES`, or New file in the settings) starts `NAME-part2.mov`,
+  `NAME-part3.mov` and so on. No frame is lost or repeated between them, and the audio is cut on
+  the exact sample, so parts placed end to end play as one.
+
+`scripts/longrun.sh SECONDS OUTDIR` records and streams for hours with generated sources while it
+stops the capture and restarts the server on a schedule, then checks the result.
 
 ## Output format
 
@@ -541,6 +572,9 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/record.rs` | Sessions, pacing thread, signals, `stop`/`pause`/`resume` |
 | `src/writer.rs` | AVAssetWriter sink, constant-frame-rate grid, pause timeline, track layout |
 | `src/screen.rs` | ScreenCaptureKit capture, displays and windows |
+| `src/capture.rs` | Keeps the screen source running: starts it again when macOS stops it |
+| `src/disk.rs` | Room on the disk: time left, warnings, stopping in time |
+| `src/awake.rs` | Keeps the display awake while recording or streaming |
 | `src/camera.rs` | Webcam (and its format) and AVCapture mic, device lists |
 | `src/look.rs` | Camera picture adjustments: white balance, exposure, color, sharpness and noise reduction in CoreImage |
 | `src/uvc.rs` | USB (UVC) camera controls through IOKit: zoom, roll, focus |
@@ -554,7 +588,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/synth.rs` | Test pattern with flash + beep, the generated test camera, and the time code both draw |
 | `src/scale.rs` | Native-resolution screen scaling (Metal Performance Shaders Lanczos, VideoToolbox fallback) |
 | `testdata/` | Test fixtures: a DJI Osmo Pocket 3's USB configuration descriptor |
-| `scripts/` | Build, self-test, soak, sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
+| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
 | `site/` | Download page: SvelteKit, deployed to Vercel (see [site/README.md](site/README.md)) |
 | `AGENTS.md`, `.agents/skills/` | Agent workflow, checks and skills from [michaelshimeles/skills](https://github.com/michaelshimeles/skills); `.claude/skills/` links to the same skills |
 | `analysis/OBS_ARCHITECTURE.md` | OBS study |

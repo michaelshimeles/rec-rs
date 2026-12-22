@@ -64,6 +64,21 @@ pub fn paths(base: &Path) -> [PathBuf; 2] {
     [named("screen"), named("camera")]
 }
 
+/// The name of part `n` of a split recording: `NAME.EXT` for the first,
+/// then `NAME-part2.EXT` and so on.
+pub fn part(base: &Path, n: u32) -> PathBuf {
+    if n <= 1 {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{stem}-part{n}");
+    if let Some(ext) = base.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    base.with_file_name(name)
+}
+
 /// The files a recording named `base` writes, the main one first: the
 /// composed video, else the screen's file.
 pub fn outputs(base: &Path, files: Files) -> Vec<PathBuf> {
@@ -78,17 +93,31 @@ pub fn outputs(base: &Path, files: Files) -> Vec<PathBuf> {
 }
 
 /// `path` and the other files of its recording that exist (the composed
-/// video and the screen's and camera's files), for showing them together.
+/// video, the screen's and camera's files, and every part of a split
+/// recording), for showing them together.
 pub fn recording_files(path: &Path) -> Vec<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let base_stem = stem.strip_suffix("-screen").or_else(|| stem.strip_suffix("-camera")).unwrap_or(&stem);
+    let base_stem = match base_stem.rsplit_once("-part") {
+        Some((s, n)) if n.parse::<u32>().is_ok() => s,
+        _ => base_stem,
+    };
     let mut name = base_stem.to_string();
     if let Some(ext) = path.extension() {
         name.push('.');
         name.push_str(&ext.to_string_lossy());
     }
     let base = path.with_file_name(name);
-    let mut out: Vec<PathBuf> = [base.clone()].into_iter().chain(paths(&base)).filter(|p| p.exists()).collect();
+    let mut out: Vec<PathBuf> = vec![];
+    for n in 1.. {
+        let p = part(&base, n);
+        let found: Vec<PathBuf> = [p.clone()].into_iter().chain(paths(&p)).filter(|p| p.exists()).collect();
+        // The first part may have been moved away already.
+        if found.is_empty() && n > 1 {
+            break;
+        }
+        out.extend(found);
+    }
     if !out.iter().any(|p| p == path) {
         out.insert(0, path.to_path_buf());
     }

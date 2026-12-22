@@ -96,4 +96,6 @@ def main():
     print("SYNC OK" if ok else "SYNC FAIL")
     sys.exit(0 if ok else 1)
 
-main()
+
+if __name__ == "__main__":
+    main()

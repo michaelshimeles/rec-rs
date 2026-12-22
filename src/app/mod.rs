@@ -7,6 +7,7 @@
 //! it feeds the replay buffer and the streams, so they keep running across
 //! preview and recording sessions and while the window is closed.
 
+mod alerts;
 mod dock;
 mod install;
 mod macos;
@@ -214,6 +215,14 @@ pub struct State {
     /// device fallback warning last shown, so it isn't repeated on restarts.
     mic_in_use: Option<Option<String>>,
     mic_warned: Option<String>,
+    /// The device that mic is, while it is connected.
+    mic_device: Option<String>,
+    /// The recording's camera was unplugged.
+    camera_away: bool,
+    /// Why the screen capture is down, while it is (see `capture`).
+    pub interrupted: Option<String>,
+    /// Recording time left on the output disk at the current settings.
+    pub disk_left: Option<f64>,
 }
 
 impl State {
@@ -344,6 +353,12 @@ impl State {
     }
 }
 
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// A finalized recording: (file, outcome).
 type Finished = (PathBuf, Result<Stats, String>);
 
@@ -365,7 +380,30 @@ struct App {
     menu_shown: bool,
     selftest: Option<SelfTest>,
     finished: Arc<Mutex<Option<Finished>>>,
+    /// The recording being saved has let go of the screen and the camera.
+    released: Arc<AtomicBool>,
+    /// A capture that couldn't start is tried again from here on, after a
+    /// wait that grows.
+    retry_at: Instant,
+    retry_wait: Duration,
+    /// The error on screen is a capture that couldn't start.
+    start_failed: bool,
+    /// Screen sharing was stopped from macOS's menu: nothing captures again
+    /// until the person dismisses the message or starts something.
+    halted: bool,
+    /// Go Live started the running recording.
+    recording_the_stream: bool,
+    /// Keeps the display awake while recording or streaming.
+    awake: Option<crate::awake::DisplayAwake>,
+    outages: alerts::Outages,
+    disk_at: Option<Instant>,
 }
+
+/// Longest wait between attempts to start a capture that failed.
+const RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// A stream or the screen capture may be down this long before Rec says so.
+const OUTAGE_GRACE: Duration = Duration::from_secs(5);
 
 fn load_devices(st: &mut State) {
     st.displays = crate::screen::displays()
@@ -456,6 +494,10 @@ impl App {
             notice: None,
             mic_in_use: None,
             mic_warned: None,
+            mic_device: None,
+            camera_away: false,
+            interrupted: None,
+            disk_left: None,
         };
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
@@ -480,6 +522,15 @@ impl App {
             menu_shown: false,
             selftest: std::env::var_os("REC_GUI_SELFTEST").map(|_| SelfTest::default()),
             finished: Arc::new(Mutex::new(None)),
+            released: Arc::new(AtomicBool::new(true)),
+            retry_at: Instant::now(),
+            retry_wait: Duration::ZERO,
+            start_failed: false,
+            halted: false,
+            recording_the_stream: false,
+            awake: None,
+            outages: Default::default(),
+            disk_at: None,
         }
     }
 
@@ -668,6 +719,8 @@ impl App {
             self.st.mic_warned = warning;
         }
         self.st.mic_in_use = o.mic.clone();
+        self.st.mic_device = o.mic.clone().and_then(|m| m.or_else(crate::camera::default_mic));
+        self.st.camera_away = false;
         Ok((o, t))
     }
 
@@ -677,6 +730,7 @@ impl App {
         load_devices(&mut self.st);
         // A camera plugged in again is a new USB device: reopen its controls.
         self.st.uvc.detach();
+        self.follow_devices();
         let s = &self.st.settings;
         let Some(sel) = s.mic.as_deref().filter(|_| s.mic_enabled) else { return };
         if self.st.recording.is_some() || self.st.preview.is_none() {
@@ -686,6 +740,97 @@ impl App {
         if self.st.mic_in_use != want {
             self.st.preview_settings = None;
         }
+    }
+
+    /// Keep a running recording's mic and camera going when one is unplugged
+    /// or comes back: another mic takes over, and the camera reopens.
+    fn follow_devices(&mut self) {
+        let Some(sess) = self.st.recording.as_mut() else { return };
+        let s = &self.st.settings;
+        if let Some(chosen) = self.st.mic_in_use.clone() {
+            let there = |id: &str| self.st.mics.iter().any(|m| m.id == id);
+            let lost = self.st.mic_device.as_deref().is_none_or(|id| !there(id));
+            // The mic picked in the settings, back again or on another port.
+            let picked = s.mic.as_deref().or(chosen.as_deref()).and_then(|sel| crate::camera::pick_mic(sel, s.mic_name.as_deref()).id);
+            let want = picked.or_else(|| if lost { crate::camera::default_mic() } else { self.st.mic_device.clone() });
+            if want.is_some() && want != self.st.mic_device {
+                let name = self.st.mics.iter().find(|m| Some(&m.id) == want.as_ref()).map_or("another microphone".into(), |m| m.name.clone());
+                match sess.set_mic(want.as_deref()) {
+                    Ok(()) => {
+                        self.st.mic_device = want;
+                        self.st.notice = Some((format!("Recording {name} now"), Instant::now()));
+                        if lost {
+                            alerts::send("Your microphone was disconnected", &format!("Rec is recording {name} instead."));
+                        }
+                    }
+                    Err(e) => eprintln!("rec: {e:#}"),
+                }
+            } else if want.is_none() && lost && self.st.mic_device.take().is_some() {
+                alerts::send("Your microphone was disconnected", "There is no other one, so the mic is silent until you connect it.");
+            }
+        }
+        if let Some((id, name)) = sess.camera().map(|(i, n)| (i.to_string(), n.to_string())) {
+            let there = self.st.cameras.iter().any(|c| c.id == id);
+            if !there && !self.st.camera_away {
+                self.st.camera_away = true;
+                alerts::send(&format!("{name} was disconnected"), "The camera picture is frozen until you connect it again.");
+            } else if there && self.st.camera_away {
+                match sess.reopen_camera() {
+                    Ok(()) => {
+                        self.st.camera_away = false;
+                        self.st.notice = Some((format!("{name} is back"), Instant::now()));
+                    }
+                    Err(e) => eprintln!("rec: reopening {name}: {e:#}"),
+                }
+            }
+        }
+    }
+
+    /// The disk's room, the display's sleep, and alerts about streams and
+    /// captures that went down or came back.
+    fn watch(&mut self) {
+        let now = Instant::now();
+        let busy = self.st.recording.is_some() || self.st.streaming();
+        if busy != self.awake.is_some() {
+            self.awake = busy.then(|| crate::awake::DisplayAwake::new("recording or streaming"));
+        }
+        let sess = self.st.recording.as_ref().or(self.st.preview.as_ref());
+        self.st.interrupted = sess.and_then(|s| s.interruption()).map(|(why, _)| why);
+        if let Some(left) = self.st.recording.as_ref().and_then(|s| s.take_low_disk()) {
+            alerts::send("Your disk is filling up", &format!("There is room for about {} more of recording.", crate::disk::duration(left)));
+        }
+        if let Some(s) = &self.st.recording {
+            self.st.disk_left = s.disk_left();
+        } else if self.disk_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
+            self.disk_at = Some(now);
+            let s = &self.st.settings;
+            let free = crate::disk::free(&s.output_dir);
+            self.st.disk_left = free.map(|f| crate::disk::secs_left(f, s.bytes_per_sec(self.st.preview_aspect as f64)));
+        }
+        if busy {
+            let what = "screen";
+            match self.outages.update(what, self.st.interrupted.is_none(), OUTAGE_GRACE, now) {
+                Some(alerts::News::Down) => {
+                    alerts::send("macOS stopped the screen capture", "Rec keeps trying to start it again. Viewers see the last picture.");
+                }
+                Some(alerts::News::Back) => alerts::send("The screen capture is back", "The recording and the stream carried on."),
+                None => {}
+            }
+        }
+        for s in &self.st.streams {
+            let Some(st) = &s.status else { continue };
+            let name = crate::live::destination_name(&s.url);
+            match self.outages.update(&s.url, st.live, OUTAGE_GRACE, now) {
+                Some(alerts::News::Down) => {
+                    let why = st.error.clone().unwrap_or_else(|| st.state.clone());
+                    alerts::send(&format!("{name} isn't getting your stream"), &format!("Rec keeps trying to connect. {why}"));
+                }
+                Some(alerts::News::Back) => alerts::send(&format!("{name} is getting your stream again"), "It reconnected."),
+                None => {}
+            }
+        }
+        let streams = &self.st.streams;
+        self.outages.retain(|k| (k == "screen" && busy) || streams.iter().any(|s| s.url == k));
     }
 
     /// Whether the live encode needs a capture session (replay or stream).
@@ -753,6 +898,9 @@ impl App {
             for s in std::mem::take(&mut self.st.streams) {
                 self.st.live.remove_output(s.id);
             }
+            if std::mem::take(&mut self.recording_the_stream) && self.st.recording.is_some() {
+                self.stop_recording();
+            }
             return;
         }
         let urls = self.st.settings.stream_urls();
@@ -764,11 +912,25 @@ impl App {
         match self.st.live.add_outputs(&urls, start) {
             Ok(added) => {
                 self.st.streams = added.into_iter().map(|(id, url)| Stream { id, url, status: None }).collect();
-                self.st.error = None;
+                self.clear_error();
+                alerts::authorize();
+                if self.st.settings.record_streams && self.st.recording.is_none() && !self.st.finishing {
+                    self.start_recording();
+                    self.recording_the_stream = self.st.recording.is_some();
+                }
                 self.sync_preview();
             }
             Err(e) => self.st.error = Some(format!("{e:#}")),
         }
+    }
+
+    /// The person acted on the error, or started something new.
+    fn clear_error(&mut self) {
+        self.st.error = None;
+        self.halted = false;
+        self.start_failed = false;
+        self.retry_at = Instant::now();
+        self.retry_wait = Duration::ZERO;
     }
 
     /// Run a preview session while the window is visible and nothing is
@@ -776,7 +938,9 @@ impl App {
     fn sync_preview(&mut self) {
         // The replay buffer and streams keep a session running while the
         // window is closed.
-        let want = (self.main_visible || self.live_wanted()) && self.st.recording.is_none() && !self.st.finishing;
+        // A long recording takes a while to save: only wait for its capture.
+        let saving = self.st.finishing && !self.released.load(Ordering::SeqCst);
+        let want = (self.main_visible || self.live_wanted()) && self.st.recording.is_none() && !saving;
         // Overlay changes are applied live (`apply_pip`), not by restarting.
         let stale = self.st.preview_settings.as_ref().map(Settings::capture_key) != Some(self.st.settings.capture_key());
         if self.st.preview.is_some() && (!want || stale) {
@@ -788,7 +952,13 @@ impl App {
             }
             self.st.preview_settings = None;
         }
-        if want && self.st.preview.is_none() && self.st.error.is_none() {
+        if self.st.error.is_none() {
+            self.halted = false;
+        }
+        // An error holds the preview back until it is dismissed. It never
+        // holds back a stream or the replay buffer, which would freeze.
+        let held = self.st.error.is_some() && (self.halted || !self.live_wanted());
+        if want && self.st.preview.is_none() && !held && Instant::now() >= self.retry_at {
             let cb = preview::callback(Arc::new(wake));
             let cam = self.st.spare_cam.take();
             match self.options(None).and_then(|(o, t)| Session::start_with_camera(&o, t, false, Some(cb), cam)) {
@@ -799,11 +969,18 @@ impl App {
                     self.st.hide_applied = Some(self.st.settings.hide());
                     self.st.preview = Some(s);
                     self.st.permissions_missing = false;
+                    self.retry_wait = Duration::ZERO;
+                    if std::mem::take(&mut self.start_failed) {
+                        self.st.error = None;
+                    }
                 }
                 Err(e) => {
                     let (msg, missing) = preview_error(&e);
                     self.st.permissions_missing = missing;
                     self.st.error = Some(msg);
+                    self.start_failed = true;
+                    self.retry_wait = (self.retry_wait * 2).clamp(Duration::from_secs(1), RETRY_MAX);
+                    self.retry_at = Instant::now() + self.retry_wait;
                 }
             }
             self.st.preview_settings = Some(self.st.settings.clone());
@@ -837,7 +1014,9 @@ impl App {
             let _ = s.finish();
         }
         self.st.preview_settings = None;
-        self.st.error = None;
+        self.clear_error();
+        self.recording_the_stream = false;
+        alerts::authorize();
         let file = self.st.settings.new_output_file();
         let cb = preview::callback(Arc::new(wake));
         let r = std::fs::create_dir_all(&self.st.settings.output_dir)
@@ -869,14 +1048,32 @@ impl App {
         self.st.spare_cam = sess.take_camera();
         let file = sess.output.clone().unwrap_or_default();
         self.st.finishing = true;
-        let done = self.finished.clone();
+        self.recording_the_stream = false;
+        self.released.store(false, Ordering::SeqCst);
+        let (done, released) = (self.finished.clone(), self.released.clone());
         // Finalizing can take a moment; keep the UI responsive.
         std::thread::spawn(move || {
-            let r = objc2::rc::autoreleasepool(|_| sess.finish()).map_err(|e| format!("{e:#}"));
+            let let_go = || {
+                released.store(true, Ordering::SeqCst);
+                wake();
+            };
+            let r = objc2::rc::autoreleasepool(|_| sess.finish_with(let_go)).map_err(|e| format!("{e:#}"));
+            released.store(true, Ordering::SeqCst);
             *done.lock().unwrap() = Some((file, r));
             let _ = std::fs::remove_file(record::pidfile_path());
             wake();
         });
+    }
+
+    /// `rec-rs stop` prints the files it finds in the pidfile: keep it up to
+    /// date when the recording starts another part.
+    fn sync_pidfile(&mut self) {
+        let Some(s) = self.st.recording.as_mut().filter(|_| self.st.settings.split_minutes > 0) else { return };
+        let files = s.files();
+        if files.len() > s.outputs.len() {
+            let _ = std::fs::write(record::pidfile_path(), record::pidfile_text(&files));
+            s.outputs = files;
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -1001,10 +1198,20 @@ impl App {
             }
         }
         let failed = self.st.recording.as_ref().is_some_and(|s| s.failed());
+        let by_user = self.st.recording.as_ref().or(self.st.preview.as_ref()).is_some_and(|s| s.failed() && s.stopped_by_user());
+        if by_user {
+            // They want nothing of the screen to go out.
+            self.halted = true;
+            for s in std::mem::take(&mut self.st.streams) {
+                self.st.live.remove_output(s.id);
+            }
+        }
         if failed {
             let err = self.st.recording.as_ref().and_then(|s| s.error()).unwrap_or_default();
             self.stop_recording();
             self.st.error = Some(format!("Recording stopped: {err}"));
+            let rest = if self.st.streaming() { " The stream goes on." } else { "" };
+            alerts::send("The recording stopped", &format!("{}.{rest}", capitalized(&err)));
         }
         if self.st.preview.as_ref().is_some_and(|s| s.failed()) {
             let err = self.st.preview.as_ref().and_then(|s| s.error()).unwrap_or_default();
@@ -1029,6 +1236,8 @@ impl App {
             m.feed(l, dt);
         }
         self.sync_preview();
+        self.watch();
+        self.sync_pidfile();
         self.st.apply_pip();
         self.st.apply_volumes();
         self.st.apply_hide();
@@ -1429,6 +1638,64 @@ impl SelfTest {
                     }
                     push(Cmd::Quit);
                     self.step = 6;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=interrupt (with REC_TEST_PATTERN): stream and
+        // record, then stop the capture the way macOS does. The recording
+        // and the stream must both carry on. With REC_SELFTEST_FAIL the
+        // recording fails instead, and only the stream carries on. With
+        // "record_streams" in the settings, Go Live and Stop Streaming start
+        // and stop the recording.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("interrupt") {
+            let report = |app: &App, what: &str| {
+                let sess = app.st.recording.as_ref().or(app.st.preview.as_ref());
+                println!(
+                    "selftest: {what} t={t:.1} recording={} recorded={:.1} capturing={} error={:?}",
+                    app.st.recording.is_some(),
+                    app.st.recording.as_ref().map_or(0.0, |r| r.recorded_secs()),
+                    sess.is_some(),
+                    app.st.error
+                );
+                for s in &app.st.streams {
+                    let Some(st) = &s.status else { continue };
+                    println!("selftest: {what} stream live={} state={} bitrate={:.2}Mb/s", st.live, st.state, st.bitrate / 1e6);
+                }
+            };
+            match self.step {
+                0 if t > 2.0 => {
+                    push(Cmd::ToggleStream);
+                    self.step = 1;
+                }
+                1 if t > 4.0 => {
+                    if !app.st.settings.record_streams {
+                        push(Cmd::ToggleRecording);
+                    }
+                    self.step = 2;
+                }
+                2 if t > 9.0 => {
+                    report(app, "before");
+                    match &app.st.recording {
+                        Some(r) if std::env::var_os("REC_SELFTEST_FAIL").is_some() => r.fail("the self-test failed it"),
+                        _ => crate::synth::interrupt(),
+                    }
+                    self.step = 3;
+                }
+                3 if t > 19.0 => {
+                    report(app, "after");
+                    if app.st.settings.record_streams {
+                        push(Cmd::ToggleStream);
+                    } else if app.st.recording.is_some() {
+                        push(Cmd::ToggleRecording);
+                    }
+                    self.step = 4;
+                }
+                4 if t > 21.0 && !app.st.finishing && app.st.recording.is_none() => {
+                    println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
                 }
                 _ => {}
             }

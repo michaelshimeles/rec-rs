@@ -82,6 +82,24 @@ if scripts/trackcheck.py "$OUT/sep-pause-screen.mov" "$OUT/sep-pause-camera.mov"
 else
   echo "FAIL  separate-pause  (see $OUT/sep-pause.check)"; fail=$((fail+1))
 fi
+# Split: parts of 3 s hold every frame, and the audio of all three tracks
+# goes on at the exact sample.
+if "$REC" record -q --test-pattern --test-mic --split 0.05 -t 8 -o "$OUT/split.mov" >/dev/null 2>"$OUT/split.log" \
+   && scripts/partscheck.py "$OUT/split.mov" "$OUT/split-part2.mov" "$OUT/split-part3.mov" --frames 480 --tone-track 2 >"$OUT/split.check" 2>&1; then
+  echo "PASS  split  (480 frames in 3 parts, audio continuous)"; pass=$((pass+1))
+else
+  echo "FAIL  split  (see $OUT/split.log, $OUT/split.check)"; fail=$((fail+1))
+fi
+# The screen capture stops by itself after 4 s, as macOS does to it: the
+# same file goes on, at full length and in sync.
+if REC_SYNTH_INTERRUPT_EVERY=4 "$REC" record -q --test-pattern --test-mic -t 10 -o "$OUT/interrupt.mov" >/dev/null 2>"$OUT/interrupt.log" \
+   && grep -q 'screen capture is back' "$OUT/interrupt.log" \
+   && scripts/synccheck.py "$OUT/interrupt.mov" --audio 1 --max-ms 1 >"$OUT/interrupt.check" 2>&1 \
+   && [ "$(ffprobe -v error -select_streams v -show_entries stream=nb_frames -of csv=p=0 "$OUT/interrupt.mov")" = 600 ]; then
+  echo "PASS  interrupt  (the capture stopped twice; one file of 600 frames, in sync)"; pass=$((pass+1))
+else
+  echo "FAIL  interrupt  (see $OUT/interrupt.log, $OUT/interrupt.check)"; fail=$((fail+1))
+fi
 # The app with Separate files on: one recording writes both files.
 mkdir -p "$OUT/guisep"
 echo '{"scene": "screen-cam", "files": "separate", "mic_enabled": false}' >"$OUT/guisep/settings.json"
@@ -209,6 +227,27 @@ if command -v mediamtx >/dev/null; then
   done
 else
   echo "SKIP  stream-rtmp, stream-whip  (install mediamtx: brew install mediamtx)"; skip=$((skip+1))
+fi
+# The app, streaming and recording: the screen capture stops (both carry
+# on), or the recording fails (the stream carries on).
+if command -v mediamtx >/dev/null; then
+  for how in capture recording; do
+    I="$OUT/interrupt-$how"; mkdir -p "$I"; mediamtx_start "$I/mediamtx"
+    echo '{"scene": "screen", "mic_enabled": false, "stream_dests": [{"dest": "rtmp://127.0.0.1:19350/int", "enabled": true}]}' >"$I/settings.json"
+    [ $how = capture ] && want='after t=.* recording=true .*error=None' || want='after t=.* recording=false .*capturing=true'
+    if env $([ $how = recording ] && echo REC_SELFTEST_FAIL=1) REC_GUI_SELFTEST=interrupt REC_TEST_PATTERN=1 REC_GUI_BACKGROUND=1 \
+         REC_STREAM_KEY=selftest REC_OUTPUT_DIR="$I" REC_SETTINGS="$I/settings.json" "$REC" gui >"$I/app.log" 2>&1 \
+       && grep -q "$want" "$I/app.log" \
+       && rate=$(sed -n 's/.*after stream live=true .*bitrate=\(.*\)Mb.*/\1/p' "$I/app.log") \
+       && awk -v r="${rate:-0}" 'BEGIN { exit !(r > 1) }'; then
+      echo "PASS  app-$how-stops  (the stream carried on at $rate Mb/s)"; pass=$((pass+1))
+    else
+      echo "FAIL  app-$how-stops  (see $I/app.log)"; fail=$((fail+1))
+    fi
+    mediamtx_stop
+  done
+else
+  echo "SKIP  app-capture-stops, app-recording-stops  (install mediamtx)"; skip=$((skip+1))
 fi
 # Quit like the Dock does (-[NSApp terminate:]) mid-recording: the app must
 # finalize the file first. Screen only, no mic or camera.

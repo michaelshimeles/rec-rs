@@ -97,6 +97,8 @@ pub struct Settings {
     /// The composed video, the screen and the camera as separate files, or
     /// both. Separate files need a camera scene.
     pub files: crate::separate::Files,
+    /// Start a new file every this many minutes of recording; 0 = one file.
+    pub split_minutes: u32,
     /// None = automatic (H.264 up to 1080p, HEVC above).
     pub codec: Option<Codec>,
     pub resolution: String,
@@ -144,6 +146,8 @@ pub struct Settings {
     /// Every service, then any custom servers. Go Live starts the enabled
     /// ones, all fed by the one live encode.
     pub stream_dests: Vec<StreamDest>,
+    /// Go Live also starts a recording, and Stop Streaming stops it.
+    pub record_streams: bool,
     /// Live encode (replay buffer and streams).
     pub live_resolution: String,
     pub stream_bitrate_kbps: u32,
@@ -173,6 +177,7 @@ impl Default for Settings {
             output_dir: default_output_dir(),
             container: "mov".into(),
             files: crate::separate::Files::Composed,
+            split_minutes: 0,
             codec: None,
             resolution: "1080p".into(),
             fps: 60,
@@ -205,6 +210,7 @@ impl Default for Settings {
             replay_enabled: false,
             replay_secs: 60,
             stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest { dest: id.to_string(), enabled: *id == "youtube" }).collect(),
+            record_streams: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
             stream_bitrate_auto: true,
@@ -368,6 +374,9 @@ impl Settings {
             preview_low_power: d.preview_low_power,
             // Only recordings write files; the preview is the same.
             files: d.files,
+            split_minutes: d.split_minutes,
+            output_dir: d.output_dir.clone(),
+            record_streams: d.record_streams,
             replay_enabled: d.replay_enabled,
             replay_secs: d.replay_secs,
             stream_dests: d.stream_dests.clone(),
@@ -382,6 +391,27 @@ impl Settings {
             hidden_windows: d.hidden_windows.clone(),
             ..self.clone()
         }
+    }
+
+    /// The most a recording with these settings writes per second, in bytes,
+    /// for a screen of this shape (width / height).
+    pub fn bytes_per_sec(&self, aspect: f64) -> f64 {
+        use crate::writer::{Codec, auto_bitrate};
+        let height = match self.resolution.as_str() {
+            "720p" => 720.0,
+            "1440p" => 1440.0,
+            "4k" => 2160.0,
+            "native" => 2880.0,
+            _ => 1080.0f64,
+        };
+        let width = (height * 16.0 / 9.0).min(height * aspect.max(0.1));
+        let size = (width as usize, (width / aspect.max(0.1)) as usize);
+        let codec = self.codec.unwrap_or(if size.0 * size.1 > 1920 * 1080 { Codec::Hevc } else { Codec::H264 });
+        let bitrate = self.bitrate_mbps.map_or_else(|| auto_bitrate(codec, size.0, size.1, self.fps), |m| (m * 1e6) as u64);
+        let files = if self.scene.uses_cam() { self.files } else { crate::separate::Files::Composed };
+        let (w, h) = self.camera_resolution.size();
+        let sources = self.system_audio as usize + self.mic_enabled as usize;
+        crate::disk::rate(size, (w as usize, h as usize), self.fps, codec, bitrate, files, self.audio_tracks, sources)
     }
 
     /// Ingest URLs of the enabled destinations (services expanded), without
@@ -452,6 +482,9 @@ impl Settings {
         }
         if let Some(o) = output {
             a.extend(["-o".into(), o.to_string_lossy().into_owned()]);
+            if self.split_minutes > 0 {
+                a.extend(["--split".into(), self.split_minutes.to_string()]);
+            }
         }
         if self.scene.uses_cam() && self.files.separate() {
             a.push("--separate".into());

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::util::sleep_unless_stopped;
+
 use super::audio::{AAC_ASC, AudioCodec};
 use super::{Formats, Output, OutputStatus, Packet};
 
@@ -716,13 +718,6 @@ fn run(u: RtmpUrl, key: String, shared: Arc<(Mutex<Shared>, Condvar)>, stop: Arc
         }
     }
     lock.lock().unwrap().state = "stopped".into();
-}
-
-pub(super) fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
-    let end = Instant::now() + d;
-    while Instant::now() < end && !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 impl Output for RtmpOutput {

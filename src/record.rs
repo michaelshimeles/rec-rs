@@ -8,21 +8,52 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use crate::camera::{self, Camera, Mic};
-use crate::synth::{Synth, TestCamera};
+use crate::capture::{Capture, Spec};
+use crate::synth::TestCamera;
 use crate::compose::{Compositor, PipSpec, Scene};
-use crate::screen::{self, ScreenCapture, ScreenConfig};
+use crate::screen::{self, ScreenConfig};
 use crate::tcc::{self, Status};
 use crate::util::*;
 use crate::writer::{AudioLayout, Codec, PreviewFn, Sink, Stats, VideoSpec};
+
+type OnInterrupted = Box<dyn Fn(String) + Send>;
 
 pub struct Shared {
     pub sink: Mutex<Option<Sink>>,
     pub error: Mutex<Option<String>>,
     /// Set when the session must end (error from a capture source/writer).
     pub stop: Arc<AtomicBool>,
+    /// The person ended the capture from macOS's screen sharing menu: it
+    /// must not start again by itself.
+    pub stopped_by_user: AtomicBool,
+    on_interrupted: Mutex<Option<OnInterrupted>>,
 }
 
 impl Shared {
+    pub fn new(sink: Option<Sink>) -> Shared {
+        Shared {
+            sink: Mutex::new(sink),
+            error: Mutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)),
+            stopped_by_user: AtomicBool::new(false),
+            on_interrupted: Mutex::new(None),
+        }
+    }
+
+    /// `f` hears why the screen source stopped (see `capture`).
+    pub fn on_interrupted(&self, f: impl Fn(String) + Send + 'static) {
+        *self.on_interrupted.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// The screen source stopped by itself: start it again, or end the
+    /// session if nothing can.
+    pub fn interrupted(&self, msg: String) {
+        match &*self.on_interrupted.lock().unwrap() {
+            Some(f) => f(msg),
+            None => self.fail(msg),
+        }
+    }
+
     pub fn with(&self, f: impl FnOnce(&mut Sink)) {
         if let Some(s) = self.sink.lock().unwrap().as_mut() {
             f(s);
@@ -107,6 +138,8 @@ pub struct Options {
     /// Which files to write: the composed video, the screen and the camera
     /// separately, or both (`--separate`, `--composed`).
     pub files: crate::separate::Files,
+    /// A generated microphone instead of the real one.
+    pub test_mic: bool,
     /// A generated camera instead of the webcam (Some(letterbox)).
     pub test_camera: Option<bool>,
     pub audio_layout: AudioLayout,
@@ -122,6 +155,8 @@ pub struct Options {
     pub mic_offset_ms: f64,
     /// Write the recording file (false: replay buffer / streams only).
     pub write: bool,
+    /// Start a new file every this many seconds of output.
+    pub split: Option<f64>,
     /// Shared live encode for the replay buffer and streams.
     pub live: Option<Arc<crate::live::Live>>,
     /// Stream destinations (URL, key) to start with the session.
@@ -159,7 +194,7 @@ pub fn check_permissions(o: &Options) -> Result<()> {
     if o.test_pattern.is_none() && tcc::screen_status() != Status::Granted {
         missing.push("Screen & System Audio Recording");
     }
-    if o.mic.is_some() && tcc::mic_status() != Status::Granted {
+    if o.mic.is_some() && !o.test_mic && tcc::mic_status() != Status::Granted {
         missing.push("Microphone");
     }
     if o.webcam.is_some() && o.test_camera.is_none() && tcc::camera_status() != Status::Granted {
@@ -176,19 +211,43 @@ pub struct Session {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     pacer: Option<std::thread::JoinHandle<()>>,
-    screen: Option<ScreenCapture>,
-    synth: Option<Synth>,
+    /// The screen (or the test pattern), kept running.
+    screen: Option<Capture>,
     test_cam: Option<TestCamera>,
     cam: Option<Camera>,
     av_mic: Option<Mic>,
     /// Keeps App Nap and timer coalescing off while capturing.
     activity: Option<SendBox<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>>,
+    /// Watches the disk while a file is written.
+    disk: Option<std::thread::JoinHandle<()>>,
+    room: Arc<Mutex<DiskRoom>>,
     pub output: Option<PathBuf>,
-    /// Every file written, `output` first (see `separate::outputs`).
+    /// The files the recording starts with, `output` first (see `separate::outputs`).
     pub outputs: Vec<PathBuf>,
     pub started: Instant,
     pub description: String,
 }
+
+/// What the disk watch found.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct DiskRoom {
+    /// Recording time left, in seconds.
+    pub left: Option<f64>,
+    /// Set when it passes a warning mark, until `Session::take_low_disk`.
+    low: Option<f64>,
+}
+
+impl Options {
+    /// The most the recording can write per second, in bytes.
+    pub fn bytes_per_sec(&self) -> f64 {
+        let sources = self.system_audio as usize + self.mic.is_some() as usize;
+        let (w, h) = self.cam_resolution.size();
+        crate::disk::rate(self.size, (w as usize, h as usize), self.fps, self.codec, self.bitrate, self.files, self.audio_layout, sources)
+    }
+}
+
+/// How often the disk watch looks.
+const DISK_EVERY: Duration = Duration::from_secs(1);
 
 /// How long a freshly started camera needs before its exposure is close to
 /// settled (measured on a MacBook Pro camera: about 94% of the final
@@ -238,6 +297,11 @@ impl Session {
             c
         });
         let path = write.then_some(o.output.as_path());
+        if let Some(p) = path
+            && let Some(e) = crate::disk::too_full(p, o.bytes_per_sec())
+        {
+            bail!(e);
+        }
         // The composed video, unless only the separate files are wanted.
         let file = path.filter(|_| o.files.composed());
         let mut sink = Sink::new(file, &spec, o.system_audio, o.mic.is_some(), o.audio_layout, o.volumes, compositor, o.scene, preview)?;
@@ -251,6 +315,9 @@ impl Session {
         }
         sink.limit_secs(o.duration);
         let outputs = if write { crate::separate::outputs(&o.output, o.files) } else { vec![] };
+        if let Some(secs) = o.split.filter(|_| write) {
+            sink.split_every(secs, &o.output, &spec, o.audio_layout);
+        }
         if write && o.files.separate() {
             let [screen, cam] = crate::separate::paths(&o.output);
             sink.write_separate(&screen, &cam, &spec, o.audio_layout, o.pip.mirror)?;
@@ -271,18 +338,19 @@ impl Session {
             l.begin_session(o.system_audio, o.mic.is_some());
             sink.set_live(l.clone());
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Shared { sink: Mutex::new(Some(sink)), error: Mutex::new(None), stop: stop.clone() });
+        let shared = Arc::new(Shared::new(Some(sink)));
+        let stop = shared.stop.clone();
         let mut sess = Session {
             shared: shared.clone(),
             stop: stop.clone(),
             pacer: None,
             screen: None,
-            synth: None,
             test_cam: None,
             cam: None,
             av_mic: None,
             activity: None,
+            disk: None,
+            room: Arc::default(),
             output: outputs.first().cloned(),
             outputs: outputs.clone(),
             started: Instant::now(),
@@ -327,6 +395,30 @@ impl Session {
                 std::thread::sleep(period);
             }
         }));
+        // Stop while the file can still be saved, not when the disk is full.
+        if write {
+            let (shared, stop, room, dir) = (shared.clone(), stop.clone(), sess.room.clone(), o.output.clone());
+            let rate = o.bytes_per_sec();
+            sess.disk = Some(std::thread::spawn(move || {
+                let mut watch = crate::disk::Watch::new(rate);
+                while !stop.load(Ordering::SeqCst) {
+                    if let Some(free) = crate::disk::free(&dir) {
+                        let state = watch.check(free);
+                        let mut r = room.lock().unwrap();
+                        r.left = Some(crate::disk::secs_left(free, rate));
+                        match state {
+                            crate::disk::Room::Fine => {}
+                            crate::disk::Room::Low(left) => {
+                                eprintln!("rec: warning: the disk has room for about {} more", crate::disk::duration(left));
+                                r.low = Some(left);
+                            }
+                            crate::disk::Room::Full => shared.fail(format!("the disk is almost full ({} free), so Rec saved the file", crate::disk::size(free))),
+                        }
+                    }
+                    crate::util::sleep_unless_stopped(&stop, DISK_EVERY);
+                }
+            }));
+        }
         use objc2_foundation::{NSActivityOptions, NSProcessInfo};
         let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
             NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical,
@@ -390,13 +482,16 @@ impl Session {
         let (w, h) = o.size;
         let sck_mic = if o.mic_backend == MicBackend::Sck { o.mic.clone() } else { None };
         if o.mic_backend == MicBackend::Avcapture
+            && !o.test_mic
             && let Some(sel) = &o.mic
         {
             self.av_mic = Some(Mic::start(sel.as_deref(), self.shared.clone())?);
         }
         match (o.test_pattern, target) {
             (Some(noise), _) => {
-                self.synth = Some(Synth::start(w, h, o.fps, pixel_format, noise, o.system_audio, self.shared.clone()));
+                let mic = o.test_mic && o.mic.is_some();
+                let spec = Spec::Pattern { width: w, height: h, fps: o.fps, pixel_format, noise, audio: o.system_audio, mic };
+                self.screen = Some(Capture::start(spec, self.shared.clone())?);
                 self.description = format!("test pattern{}", if noise { " (noise)" } else { "" });
             }
             (None, Some(target)) => {
@@ -414,7 +509,7 @@ impl Session {
                     system_audio: o.system_audio,
                     mic: sck_mic,
                 };
-                self.screen = Some(ScreenCapture::start(&cfg, self.shared.clone())?);
+                self.screen = Some(Capture::start(Spec::Screen(cfg), self.shared.clone())?);
             }
             (None, None) => bail!("internal: no capture target"),
         }
@@ -423,9 +518,6 @@ impl Session {
 
     fn stop_sources(&mut self) -> Option<anyhow::Error> {
         let err = self.screen.take().and_then(|mut s| s.stop().err());
-        if let Some(mut s) = self.synth.take() {
-            s.stop();
-        }
         if let Some(mut c) = self.test_cam.take() {
             c.stop();
         }
@@ -442,6 +534,22 @@ impl Session {
     /// one (`start_with_camera`).
     pub fn take_camera(&mut self) -> Option<Camera> {
         self.cam.take()
+    }
+
+    /// Open the camera again after it was unplugged and came back.
+    pub fn reopen_camera(&mut self) -> Result<()> {
+        let Some(c) = self.cam.take() else { return Ok(()) };
+        c.stop();
+        let new = Camera::start(Some(&c.id), c.resolution, self.shared.clone());
+        // Kept on failure, to try again when it next appears.
+        self.cam = Some(match new {
+            Ok(n) => n,
+            Err(e) => {
+                self.cam = Some(c);
+                return Err(e);
+            }
+        });
+        Ok(())
     }
 
     pub fn camera_name(&self) -> Option<&str> {
@@ -514,8 +622,50 @@ impl Session {
     /// preview, the file and the live encode all follow.
     pub fn set_hide(&self, hide: &crate::screen::Hide) {
         if let Some(s) = &self.screen {
-            s.set_hide(hide.clone());
+            s.set_hide(hide);
         }
+    }
+
+    /// Record another microphone from now on (None = the system default).
+    pub fn set_mic(&mut self, id: Option<&str>) -> Result<()> {
+        if let Some(m) = self.av_mic.take() {
+            m.stop();
+            self.av_mic = Some(Mic::start(id, self.shared.clone())?);
+        }
+        self.screen.as_ref().map_or(Ok(()), |s| s.set_mic(id))
+    }
+
+    /// Why the screen source is down and for how long, while it is. The
+    /// file and the streams hold the last frame until it is back.
+    pub fn interruption(&self) -> Option<(String, Duration)> {
+        self.screen.as_ref().and_then(|s| s.interruption())
+    }
+
+    /// The person ended the capture from macOS's screen sharing menu.
+    pub fn stopped_by_user(&self) -> bool {
+        self.shared.stopped_by_user.load(Ordering::SeqCst)
+    }
+
+    /// Self-test hook: end the session as a failed writer would.
+    pub fn fail(&self, why: &str) {
+        self.shared.fail(why.into());
+    }
+
+    /// Recording time left on the disk, in seconds.
+    pub fn disk_left(&self) -> Option<f64> {
+        self.room.lock().unwrap().left
+    }
+
+    /// The time left, once each time it passes a warning mark.
+    pub fn take_low_disk(&self) -> Option<f64> {
+        self.room.lock().unwrap().low.take()
+    }
+
+    /// Every file written so far (more than `outputs` when it splits).
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut f = vec![];
+        self.shared.with(|s| f = s.files().to_vec());
+        f
     }
 
     pub fn cam_aspect(&self) -> Option<f64> {
@@ -542,13 +692,24 @@ impl Session {
     }
 
     /// Stop capture and finalize the file (if any). Blocks until written.
-    pub fn finish(mut self) -> Result<Stats> {
+    pub fn finish(self) -> Result<Stats> {
+        self.finish_with(|| {})
+    }
+
+    /// `finish`, calling `released` once the capture has stopped and
+    /// another session may start. A long recording takes a while to save,
+    /// and a stream can't wait for that.
+    pub fn finish_with(mut self, released: impl FnOnce()) -> Result<Stats> {
         let end = secs(host_now());
         self.stop.store(true, Ordering::SeqCst);
         if let Some(p) = self.pacer.take() {
             let _ = p.join();
         }
         let stop_err = self.stop_sources();
+        if let Some(d) = self.disk.take() {
+            let _ = d.join();
+        }
+        released();
         if let Some(t) = self.activity.take() {
             unsafe { objc2_foundation::NSProcessInfo::processInfo().endActivity(&t.0) };
         }
@@ -622,6 +783,8 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
     }
 
 
+    let _awake = crate::awake::DisplayAwake::new("recording the screen");
+    let mut files = sess.outputs.clone();
     let mut last_status = Instant::now();
     let mut warned_no_frames = false;
     let mut saves: Vec<std::thread::JoinHandle<Result<PathBuf>>> = vec![];
@@ -666,6 +829,17 @@ pub fn run(o: Options, target: Option<screen::Target>) -> Result<Stats> {
         if !warned_no_frames && el > 3.0 && !sess.has_frames() {
             warned_no_frames = true;
             eprintln!("rec: warning: no screen frames after 3s (is Screen Recording permission granted?)");
+        }
+        if o.split.is_some() && last_status.elapsed() >= Duration::from_secs(1) {
+            // `rec-rs stop` prints the files it finds here.
+            let now = sess.files();
+            if now != files {
+                files = now;
+                let _ = std::fs::write(&pidfile, pidfile_text(&files));
+            }
+        }
+        if last_status.elapsed() >= Duration::from_secs(1) && o.quiet {
+            last_status = Instant::now();
         }
         if !o.quiet && last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
@@ -756,11 +930,12 @@ pub fn stop_running() -> Result<()> {
         bail!("no recording in progress (stale pidfile removed)");
     }
     unsafe { libc::kill(pid, libc::SIGINT) };
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // Saving many hours of video can take minutes.
+    let deadline = Instant::now() + Duration::from_secs(30 * 60);
     // Done when the recorder removes its pidfile (file finalized) or exits.
     while unsafe { libc::kill(pid, 0) } == 0 && path.exists() {
         if Instant::now() > deadline {
-            bail!("recorder (pid {pid}) did not exit within 90s");
+            bail!("recorder (pid {pid}) did not exit within 30 minutes");
         }
         std::thread::sleep(Duration::from_millis(50));
     }

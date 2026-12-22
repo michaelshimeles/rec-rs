@@ -1,7 +1,10 @@
 mod app;
+mod awake;
 mod bars;
 mod camera;
+mod capture;
 mod compose;
+mod disk;
 mod hotkey;
 mod live;
 mod look;
@@ -266,6 +269,10 @@ pub struct RecordArgs {
     /// With --separate: also write the composed video (the scene) to NAME.mov.
     #[arg(long, requires = "separate")]
     composed: bool,
+    /// Start a new file every MINUTES of recording, with nothing lost
+    /// between them: NAME.mov, NAME-part2.mov, NAME-part3.mov...
+    #[arg(long, value_name = "MINUTES")]
+    split: Option<f64>,
     /// Live encode (replay and streams) size.
     #[arg(long, default_value = "1080p")]
     live_resolution: String,
@@ -309,6 +316,10 @@ pub struct RecordArgs {
     /// With --test-pattern: add random noise blocks to stress the encoder.
     #[arg(long, requires = "test_pattern")]
     noise: bool,
+    /// With --test-pattern: a generated microphone (self-test; needs no
+    /// Microphone permission).
+    #[arg(long, requires = "test_pattern", hide = true)]
+    test_mic: bool,
     /// A generated camera instead of a webcam (self-test; needs no Camera
     /// permission): 1280x720 at 30 fps, flashing white with the test
     /// pattern. `letterbox` sends a 720x1280 frame with a 16:9 picture and
@@ -509,6 +520,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
         quiet: a.quiet,
         test_pattern: a.test_pattern.then_some(a.noise),
         files: separate::Files::from_flags(a.separate, a.composed),
+        test_mic: a.test_mic,
         test_camera: a.test_camera.as_deref().map(|k| k == "letterbox"),
         audio_layout: a.audio_tracks,
         volumes: [a.system_gain, a.mic_gain].map(|db| mixer::Volume { db, muted: false }),
@@ -517,9 +529,13 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
         system_offset_ms: a.system_audio_offset_ms,
         mic_offset_ms: a.mic_offset_ms,
         write: !a.no_record,
+        split: a.split.map(|m| m * 60.0),
         live: None,
         streams: vec![],
     };
+    if a.split.is_some_and(|m| !(0.05..=24.0 * 60.0).contains(&m)) {
+        bail!("--split must be at most 1440 minutes (a day)");
+    }
     record::check_permissions(&opts)?;
     if !(1..=240).contains(&a.fps) || 60000 % a.fps != 0 {
         bail!("--fps must divide 60000 (e.g. 24, 25, 30, 50, 60, 120)");
@@ -623,10 +639,11 @@ pub fn parse_record_args(args: &[&str]) -> Result<RecordArgs> {
 
 fn record(a: RecordArgs) -> Result<()> {
     let (opts, target) = prepare(a)?;
-    let files = separate::outputs(&opts.output, opts.files);
+    let separate = opts.files.separate();
     let quiet = opts.quiet;
     let wrote = opts.write;
     let stats = record::run(opts, target)?;
+    let files = &stats.files;
     if !wrote {
         if !quiet {
             eprintln!("rec: stopped ({} video frames, {} dropped)", stats.video_frames_out, stats.video_drops);
@@ -647,7 +664,7 @@ fn record(a: RecordArgs) -> Result<()> {
             stats.audio_drops,
             stats.audio_clipped_samples
         );
-        if files.len() > 1 {
+        if separate {
             eprintln!(
                 "rec: separate files: screen {} frames, camera {} frames, {} dropped",
                 stats.separate_frames[0], stats.separate_frames[1], stats.separate_drops
@@ -657,9 +674,10 @@ fn record(a: RecordArgs) -> Result<()> {
     if std::env::var_os("REC_DEBUG").is_some() {
         let avg = |sum: f64, n: u64| if n == 0 { 0.0 } else { sum / n as f64 * 1000.0 };
         eprintln!(
-            "rec: debug: encoder busy retries {}, audio gaps filled {}, longest pacer pass {:.1} ms",
+            "rec: debug: encoder busy retries {}, audio gaps filled {}, silence for absent sources {:.1} s, longest pacer pass {:.1} ms",
             stats.video_retries,
             stats.audio_gaps_filled,
+            stats.silence_secs,
             stats.pacer_max * 1000.0
         );
         eprintln!(
@@ -672,7 +690,7 @@ fn record(a: RecordArgs) -> Result<()> {
             stats.cam_frames_in
         );
     }
-    for f in &files {
+    for f in files {
         println!("{}", f.display());
     }
     Ok(())

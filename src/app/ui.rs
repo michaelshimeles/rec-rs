@@ -82,6 +82,10 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                 } else if st.preview.is_some() {
                     pill(ui, "PREVIEW", p.control, p.secondary);
                 }
+                if st.interrupted.is_some() {
+                    ui.add_space(4.0);
+                    pill(ui, "SCREEN LOST, RETRYING", Color32::from_rgb(0xff, 0x95, 0x00), Color32::WHITE);
+                }
                 let live = st.streams.iter().filter(|s| s.status.as_ref().is_some_and(|s| s.live)).count();
                 if live > 0 {
                     ui.add_space(4.0);
@@ -744,6 +748,15 @@ fn sources(ui: &mut Ui, st: &mut State) {
         w::divider(ui);
         w::row(ui, "Folder", |ui| value(ui, tilde(&s.output_dir)));
         w::divider(ui);
+        if let Some(left) = st.disk_left {
+            let low = left < 30.0 * 60.0;
+            w::row(ui, "Space for", |ui| {
+                let text = if left < 60.0 { "Disk full".to_string() } else { format!("{} of recording", crate::disk::duration(left)) };
+                ui.label(RichText::new(text).color(if low { RED } else { p.secondary }))
+            })
+            .on_hover_text("At least this long at these settings. A quiet screen takes less room. Rec saves the file and stops before the disk is full.");
+            w::divider(ui);
+        }
         separate_controls(ui, &mut s, idle);
     });
 
@@ -1155,6 +1168,9 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         s.stream_dests.push(StreamDest { dest: String::new(), enabled: true });
     }
     w::divider(ui);
+    w::row(ui, "Record when I go live", |ui| w::switch(ui, &mut s.record_streams, !live))
+        .on_hover_text("Go Live also starts a recording, and Stop Streaming stops and saves it");
+    w::divider(ui);
     let ready = on > 0 && blocker.is_none();
     // Rows with the same server are one stream.
     let n = s.stream_urls().len();
@@ -1277,6 +1293,13 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
             (Files::Both, "Both: the video and the two files".to_string()),
         ];
         combo(ui, "files", &mut s.files, &opts, st.recording.is_none() && !st.finishing);
+        ui.end_row();
+        ui.label("New file");
+        let opts: Vec<(u32, String)> = [(0, "Never (one file)"), (30, "Every 30 minutes"), (60, "Every hour"), (120, "Every 2 hours"), (240, "Every 4 hours")]
+            .iter()
+            .map(|(m, l)| (*m, l.to_string()))
+            .collect();
+        combo(ui, "split", &mut s.split_minutes, &opts, st.recording.is_none());
         ui.end_row();
         if s.files.separate() && !s.scene.uses_cam() {
             ui.label("");

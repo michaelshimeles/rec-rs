@@ -102,6 +102,11 @@ pub struct MicPick {
     pub warning: Option<String>,
 }
 
+/// The unique ID of the system's default microphone.
+pub fn default_mic() -> Option<String> {
+    unsafe { AVCaptureDevice::defaultDeviceWithMediaType(AVMediaTypeAudio.unwrap()).map(|d| d.uniqueID().to_string()) }
+}
+
 /// Resolve a mic selector without failing: by unique ID, then by name, then
 /// the system default with a warning. Audio never blocks a session.
 pub fn pick_mic(sel: &str, name: Option<&str>) -> MicPick {
@@ -650,8 +655,6 @@ mod tests {
     #[test]
     #[ignore]
     fn live_camera() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
         use std::time::Duration;
         if crate::tcc::camera_status() != crate::tcc::Status::Granted {
             println!("camera access is {}; skipped", crate::tcc::camera_status());
@@ -664,7 +667,7 @@ mod tests {
             println!("{name} is in use by another app; skipped");
             return;
         }
-        let shared = || Arc::new(Shared { sink: Mutex::new(None), error: Mutex::new(None), stop: Arc::new(AtomicBool::new(false)) });
+        let shared = || Arc::new(Shared::new(None));
         let report = |what: &str, out: &CameraOutput| unsafe {
             let f = format_info(&dev.activeFormat());
             let bars = out.ivars().bars.lock().unwrap().current();
