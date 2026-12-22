@@ -278,6 +278,7 @@ impl Synth {
             let mut n = 0u64;
             // Self-test hook: also stop by itself every this many seconds.
             let every: u64 = std::env::var("REC_SYNTH_INTERRUPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let late: u64 = std::env::var("REC_SYNTH_LATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             while !stop2.load(Ordering::SeqCst) {
                 if INTERRUPT.swap(false, Ordering::SeqCst) || (every > 0 && n >= every * fps as u64) {
                     stop2.store(true, Ordering::SeqCst);
@@ -288,6 +289,11 @@ impl Synth {
                 let now = secs(host_now());
                 if due > now {
                     std::thread::sleep(Duration::from_secs_f64(due - now));
+                }
+                // Self-test hook: one frame in every 5 s arrives this many ms
+                // late, as on a busy Mac.
+                if late > 0 && n % (5 * fps as u64) == 2 * fps as u64 {
+                    std::thread::sleep(Duration::from_millis(late));
                 }
                 objc2::rc::autoreleasepool(|_| {
                     let mut buf = std::ptr::null_mut();

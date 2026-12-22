@@ -100,6 +100,14 @@ if REC_SYNTH_INTERRUPT_EVERY=4 "$REC" record -q --test-pattern --test-mic -t 10 
 else
   echo "FAIL  interrupt  (see $OUT/interrupt.log, $OUT/interrupt.check)"; fail=$((fail+1))
 fi
+# A frame that arrives 220 ms late, which a busy Mac causes, leaves the
+# picture moving: it used to stand still for seconds afterwards.
+if REC_SYNTH_LATE_MS=220 "$REC" record -q --test-pattern --no-mic -t 12 -o "$OUT/late.mov" >/dev/null 2>"$OUT/late.log" \
+   && scripts/stillcheck.py "$OUT/late.mov" --max-frames 20 >"$OUT/late.check" 2>&1; then
+  echo "PASS  late-frame  ($(head -1 "$OUT/late.check"))"; pass=$((pass+1))
+else
+  echo "FAIL  late-frame  (see $OUT/late.log, $OUT/late.check)"; fail=$((fail+1))
+fi
 # The app with Separate files on: one recording writes both files.
 mkdir -p "$OUT/guisep"
 echo '{"scene": "screen-cam", "files": "separate", "mic_enabled": false}' >"$OUT/guisep/settings.json"

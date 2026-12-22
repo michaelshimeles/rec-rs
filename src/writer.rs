@@ -467,9 +467,10 @@ unsafe impl Send for Sink {}
 /// frames still land in their own slot.
 pub const LAG_SECS: f64 = 0.05;
 
-/// Frames buffered per source before the oldest are dropped.
-/// ScreenCaptureKit's queue depth is 8: hold at most 7, which covers the
-/// emission lag at 60 fps up to about 115 ms of continuous motion.
+/// Frames buffered per source before some are dropped. ScreenCaptureKit's
+/// queue depth is 8: hold at most 7, which covers the emission lag at 60 fps
+/// up to about 115 ms of continuous motion. Further behind, the picture runs
+/// at a lower frame rate (see `Sink::cap`).
 const QUEUE_MAX: usize = 7;
 
 /// How far behind its time a frame slot may fall while the encoder is busy
@@ -1342,16 +1343,24 @@ impl Sink {
         }
     }
 
-    /// Bound a frame queue. A dropped frame becomes the current one only
-    /// if it is due by the next slot: when emission runs behind, a newer
-    /// frame must not be shown under an earlier timestamp (that put
-    /// content up to several frames early); it is skipped instead.
+    /// Bound a frame queue. Frames that are due by the next slot go first:
+    /// the newest of them is the current one. If the queue is still too long,
+    /// emission runs further behind than it can hold. It is then thinned out
+    /// where frames lie closest together, so the picture goes on at a lower
+    /// frame rate. (Dropping the oldest would drop every frame just before
+    /// its time, and the picture would stand still.) No frame is ever shown
+    /// before its time.
     fn cap<T>(q: &mut VecDeque<(f64, T)>, last: &mut Option<T>, max: usize, due: f64) {
         while q.len() > max {
-            let (pts, pb) = q.pop_front().unwrap();
-            if pts <= due || last.is_none() {
-                *last = Some(pb);
+            if q[0].0 <= due || last.is_none() {
+                *last = q.pop_front().map(|x| x.1);
+                continue;
             }
+            // Never the first, which is shown next, nor the newest, which the
+            // ones that follow are measured from.
+            let gap = |i: usize| q[i + 1].0 - q[i - 1].0;
+            let i = (1..q.len() - 1).min_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(0);
+            q.remove(i);
         }
     }
 
@@ -1932,6 +1941,44 @@ mod tests {
         let cur = ids[&(CFRetained::as_ptr(&last.as_ref().unwrap().0).as_ptr() as usize)];
         assert_eq!(cur, 2, "current frame stays due, later ones are skipped");
         assert_eq!(q.len(), 4);
+    }
+
+    /// Show `n` frames of a 60 fps source while emission runs `lag` seconds
+    /// behind it, as it does for seconds after one late frame. Returns the
+    /// longest run of slots that showed the same picture, and how many
+    /// pictures were shown.
+    fn shown_behind(lag: f64, n: i64) -> (usize, usize) {
+        use super::*;
+        let v = VideoSpec { width: 64, height: 36, fps: 60, codec: Codec::H264, bitrate: 1_000_000, pixel_format: crate::util::PIX_BGRA };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let to = seen.clone();
+        // The preview gets every other slot, which is enough to see it move.
+        let show: PreviewFn = std::sync::Arc::new(move |b| to.lock().unwrap().push(CFRetained::as_ptr(&b).as_ptr() as usize));
+        let vols = [Volume { db: 0.0, muted: false }; 2];
+        let mut s = Sink::new(None, &v, false, false, AudioLayout::Both, vols, None, Scene::Screen, Some(show)).unwrap();
+        // Kept, so that no buffer is used twice.
+        let frames: Vec<_> = (0..n).map(|_| frame(64, 36)).collect();
+        for (i, f) in frames.iter().enumerate() {
+            s.push_screen(unsafe { CMTime::new(1000 * 60 + i as i64, 60) }, f.clone());
+            s.emit_until(1000.0 + i as f64 / 60.0 - lag);
+        }
+        let seen = seen.lock().unwrap();
+        let mut pictures = seen.clone();
+        pictures.sort();
+        pictures.dedup();
+        (seen.chunk_by(|a, b| a == b).map(<[usize]>::len).max().unwrap() * 2, pictures.len())
+    }
+
+    /// One frame that arrives 200 ms late makes emission wait that long for a
+    /// few seconds. The queue is shorter than that, and the picture used to
+    /// stand still meanwhile.
+    #[test]
+    fn the_picture_keeps_moving_far_behind() {
+        for lag in [0.05, 0.1, 0.125, 0.16, 0.225, 0.3] {
+            let (still, pictures) = shown_behind(lag, 240);
+            println!("{lag} s behind: {pictures} pictures in 4 s, each for at most {still} frames");
+            assert!(still <= 6, "{lag} s behind, the picture stood still for {still} frames ({pictures} pictures in 4 s)");
+        }
     }
 
     /// A BGRA test frame.

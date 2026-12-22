@@ -47,6 +47,6 @@ code=0; wait $rec || code=$?
 {
   echo "recorder exit $code after about $t s"
   tr '\r' '\n' <"$OUT/rec.err" | grep -E "stopped:|back after|reconnecting|saved|debug|error|warning" || true
-  scripts/longcheck.py "$OUT/long.mov" "$DUR" "$OUT/progress"
+  scripts/longcheck.py "$OUT/long.mov" "$DUR" "$OUT/progress" "$(tr '\r' '\n' <"$OUT/rec.err" | grep -c 'capture is back')"
 } >"$OUT/report" 2>&1 || true
 echo done >>"$OUT/report"
