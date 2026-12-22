@@ -21,7 +21,7 @@ Work from top to bottom. Each part ships as its own PR.
 - [x] Send a macOS notification when a recording or stream stops or reconnects.
 - [x] Keep the picture moving after a frame arrives late. The first 6-hour run lost no frame but
       its picture stood still 36 times, for up to 8 s, and its check missed it.
-- [ ] Pass a 6-hour run with generated sources on the fixed code (`scripts/longrun.sh 21600 DIR`).
+- [x] Pass a 6-hour run with generated sources on the fixed code (`scripts/longrun.sh 21600 DIR`).
 - [ ] Record and stream for hours with the real screen, camera and mic.
 - [x] Force failures with generated sources: capture stopped, disk full, network lost, mic lost.
 - [ ] Unplug a real display, mic and camera during a recording and a stream.

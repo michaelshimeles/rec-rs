@@ -475,7 +475,8 @@ A recording or a stream of many hours has to survive what happens on a Mac meanw
   the exact sample, so parts placed end to end play as one.
 
 `scripts/longrun.sh SECONDS OUTDIR` records and streams for hours with generated sources while it
-stops the capture and restarts the server on a schedule, then checks the result.
+stops the capture and restarts the server on a schedule, then checks the result. A 6-hour run is in
+[PERFORMANCE.md](PERFORMANCE.md#6-hour-runs-2026-12-22).
 
 ## Output format
 

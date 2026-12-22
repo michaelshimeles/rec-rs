@@ -21,7 +21,9 @@ def stills(path, longer_than):
     w, fps = int(v["width"]), tc.fps_of(v)
     b = max(4, w // 48)
     vf = f"crop={tc.BLOCKS * b}:{2 * b}:{b}:{b},scale={tc.BLOCKS}:1:flags=area,format=gray"
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-i", path, "-map", "0:v:0", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+    # In software: three times as fast here as copying every frame back from
+    # the hardware decoder.
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-threads", "4", "-i", path, "-map", "0:v:0", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
                          stdout=subprocess.PIPE, bufsize=1 << 20)
     n = repeated = run = 0
     prev, out = None, []
