@@ -102,8 +102,12 @@ else
 fi
 # A frame that arrives 220 ms late, which a busy Mac causes, leaves the
 # picture moving: it used to stand still for seconds afterwards.
-if REC_SYNTH_LATE_MS=220 "$REC" record -q --test-pattern --no-mic -t 12 -o "$OUT/late.mov" >/dev/null 2>"$OUT/late.log" \
-   && scripts/stillcheck.py "$OUT/late.mov" --max-frames 20 >"$OUT/late.check" 2>&1; then
+# Rec's own count of repeated frames must agree with the pictures.
+if REC_SYNTH_LATE_MS=220 "$REC" record --test-pattern --no-mic -t 12 -o "$OUT/late.mov" >/dev/null 2>"$OUT/late.log" \
+   && scripts/stillcheck.py "$OUT/late.mov" --max-frames 20 >"$OUT/late.check" 2>&1 \
+   && counted=$(sed -n 's/.*video frames, \([0-9]*\) duplicated.*/\1/p' "$OUT/late.log") \
+   && seen=$(sed -n '1s/.*frames, \([0-9]*\) repeat.*/\1/p' "$OUT/late.check") \
+   && [ $((counted - seen)) -le 3 ] && [ $((seen - counted)) -le 3 ]; then
   echo "PASS  late-frame  ($(head -1 "$OUT/late.check"))"; pass=$((pass+1))
 else
   echo "FAIL  late-frame  (see $OUT/late.log, $OUT/late.check)"; fail=$((fail+1))

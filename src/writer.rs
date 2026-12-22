@@ -428,6 +428,8 @@ pub struct Sink {
     live: Option<std::sync::Arc<crate::live::Live>>,
     screen_q: VecDeque<(f64, Pb)>,
     screen_last: Option<Pb>,
+    /// `screen_last` changed since the last slot (see `cap`).
+    screen_new: bool,
     cam_q: VecDeque<(f64, CamFrame)>,
     cam_last: Option<CamFrame>,
     compositor: Option<Compositor>,
@@ -594,6 +596,7 @@ impl Sink {
             audio_offset: [0.0; 2],
             screen_q: VecDeque::new(),
             screen_last: None,
+            screen_new: false,
             cam_q: VecDeque::new(),
             cam_last: None,
             compositor,
@@ -974,7 +977,7 @@ impl Sink {
         // Never hold more than a few ScreenCaptureKit surfaces (its queue
         // depth is 8).
         let due = self.due_time();
-        Self::cap(&mut self.screen_q, &mut self.screen_last, QUEUE_MAX, due);
+        self.screen_new |= Self::cap(&mut self.screen_q, &mut self.screen_last, QUEUE_MAX, due);
     }
 
     /// A camera frame captured at `pts`, with the black bars to crop off it.
@@ -1349,11 +1352,13 @@ impl Sink {
     /// where frames lie closest together, so the picture goes on at a lower
     /// frame rate. (Dropping the oldest would drop every frame just before
     /// its time, and the picture would stand still.) No frame is ever shown
-    /// before its time.
-    fn cap<T>(q: &mut VecDeque<(f64, T)>, last: &mut Option<T>, max: usize, due: f64) {
+    /// before its time. Returns whether the current frame changed.
+    fn cap<T>(q: &mut VecDeque<(f64, T)>, last: &mut Option<T>, max: usize, due: f64) -> bool {
+        let mut changed = false;
         while q.len() > max {
             if q[0].0 <= due || last.is_none() {
                 *last = q.pop_front().map(|x| x.1);
+                changed = true;
                 continue;
             }
             // Never the first, which is shown next, nor the newest, which the
@@ -1362,6 +1367,7 @@ impl Sink {
             let i = (1..q.len() - 1).min_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(0);
             q.remove(i);
         }
+        changed
     }
 
     /// Pick the newest queued frame captured at or before `t`.
@@ -1422,7 +1428,8 @@ impl Sink {
             }
             let before = self.screen_q.len();
             Self::pick(&mut self.screen_q, &mut self.screen_last, slot_t + half);
-            let fresh = self.screen_q.len() != before;
+            // A full queue may have moved on to a new frame already.
+            let fresh = std::mem::take(&mut self.screen_new) | (self.screen_q.len() != before);
             Self::pick(&mut self.cam_q, &mut self.cam_last, slot_t + half);
             self.next_slot += 1;
             let write = self.pauses.offset_at(slot as f64).is_some() && self.limit.is_none_or(|l| self.out_slot < l);
