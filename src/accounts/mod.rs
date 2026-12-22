@@ -243,6 +243,7 @@ impl Accounts {
             match r.and_then(|t| me.save(s, t)) {
                 Ok(name) => me.set(s, State::SignedIn { name }),
                 Err(e) => {
+                    me.forget(s, attempt);
                     me.set(s, State::SignedOut);
                     me.set_error(s, Some(format!("{e:#}")));
                 }
@@ -268,8 +269,8 @@ impl Accounts {
     }
 
     pub fn cancel_sign_in(&self, s: Service) {
-        self.new_attempt(s);
-        self.set(s, State::SignedOut);
+        // As signing out: tokens from before may still be waiting to go.
+        self.sign_out(s);
     }
 
     fn save(&self, s: Service, t: Tokens) -> Result<String> {
@@ -286,6 +287,9 @@ impl Accounts {
         self.set_error(s, None);
         self.set(s, State::SignedOut);
         *self.slot(s).channel.lock().unwrap() = None;
+        // At once, in case Rec quits next. `forget` does it again after a
+        // renewal that is under way and saves its tokens.
+        let _ = keychain::remove(keychain::ACCOUNT, s.id());
         let me = self.clone();
         std::thread::spawn(move || me.forget(s, attempt));
     }

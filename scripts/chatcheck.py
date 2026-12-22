@@ -130,6 +130,9 @@ def main():
     check("status=[On, On, On] error=None" in text, "every chat is on at the end")
     calls = [json.loads(l) for l in open(OUT + "/api.log")]
     check(any(c["body"].get("grant_type") == "refresh_token" and c["path"] == "google-token" for c in calls), "an expired YouTube token is renewed")
+    kept = json.load(open(OUT + "/secrets.json"))
+    check("rec-rs account/twitch" not in kept and "rec-rs account/youtube" in kept, "signing out leaves nothing behind, also after a sign-in that was cancelled")
+    check(any(c["path"] == "twitch-id/revoke" for c in calls), "and tells Twitch")
     check(sum(c["path"] == "twitch-api/chat/messages" for c in calls) == 1, "one message sent to Twitch")
     live = [c["body"] for c in calls if c["path"] == "x-api/broadcasts" and c["method"] == "POST"]
     check(live == [{"source_id": "9123456789012345678", "should_not_tweet": False, "title": "Chat test"}], "X goes live once, with the title, after it has the video")

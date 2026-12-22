@@ -279,6 +279,10 @@ pub struct State {
     /// The platforms' chats, and the reply being typed.
     pub chat: crate::chat::Chat,
     pub chat_text: String,
+    /// The IDs of `displays`, and the one the settings' number stands for: a
+    /// number means another display once one is unplugged.
+    display_ids: Vec<u32>,
+    display_picked: Option<(usize, u32)>,
     /// App registrations being typed in the settings.
     pub client_inputs: [crate::accounts::Client; crate::accounts::COUNT],
     /// The service whose app registration is being replaced.
@@ -492,6 +496,38 @@ impl State {
     }
 }
 
+/// The setting keeps pointing at the display that was picked when the numbers
+/// change: at its new number, or at 0 while it isn't connected. The running
+/// capture goes on, since it is the same display.
+fn renumber_display(st: &mut State) {
+    let old = st.settings.display;
+    let Some(now) = new_number(&st.display_ids, old, st.display_picked) else { return };
+    st.settings.display = now;
+    st.display_picked = st.display_picked.map(|(_, id)| (now, id));
+    if let Some(p) = st.preview_settings.as_mut().filter(|p| p.display == old) {
+        p.display = now;
+    }
+}
+
+/// The number of the picked display in a new list, or 0 if it isn't there.
+/// None: nothing to go by (no list, or another number was picked since).
+fn new_number(ids: &[u32], old: usize, picked: Option<(usize, u32)>) -> Option<usize> {
+    let (_, id) = picked.filter(|(n, _)| *n == old && !ids.is_empty())?;
+    Some(ids.iter().position(|d| *d == id).map_or(0, |i| i + 1))
+}
+
+/// The number (from 1) of the display to capture now: `wanted` as the person
+/// picked it from `listed`, found again among the ones `connected` now (both
+/// are IDs). `picked` is what an earlier capture settled on. None: it isn't
+/// connected.
+fn find_display(connected: &[u32], listed: &[u32], wanted: usize, picked: Option<(usize, u32)>) -> Option<(usize, u32)> {
+    let id = match picked {
+        Some((n, id)) if n == wanted => id,
+        _ => *listed.get(wanted.checked_sub(1)?)?,
+    };
+    connected.iter().position(|c| *c == id).map(|i| (i + 1, id))
+}
+
 /// Follow someone talking into a muted mic: the seconds so far (negative
 /// once told) with `dt` more at `db`, and whether to tell them now. Speech is
 /// about -30 dB; a cough or a door doesn't last long enough.
@@ -580,14 +616,10 @@ const RETRY_MAX: Duration = Duration::from_secs(15);
 const OUTAGE_GRACE: Duration = Duration::from_secs(5);
 
 fn load_devices(st: &mut State) {
-    st.displays = crate::screen::displays()
-        .map(|ds| {
-            ds.iter()
-                .enumerate()
-                .map(|(i, d)| format!("Display {} — {}×{}", i + 1, d.pixels.0, d.pixels.1))
-                .collect()
-        })
-        .unwrap_or_default();
+    let displays = crate::screen::displays().unwrap_or_default();
+    st.displays = displays.iter().enumerate().map(|(i, d)| format!("Display {} — {}×{}", i + 1, d.pixels.0, d.pixels.1)).collect();
+    st.display_ids = displays.iter().map(|d| d.id).collect();
+    renumber_display(st);
     let windows = crate::screen::windows().unwrap_or_default();
     let label = |w: &crate::screen::WindowInfo| format!("{} — {}", w.app, w.title);
     st.windows = windows.iter().filter(|w| !w.title.is_empty()).map(|w| (w.id, label(w))).collect();
@@ -672,6 +704,8 @@ impl App {
             muted_talk: 0.0,
             chat: crate::chat::Chat::new(wake),
             chat_text: String::new(),
+            display_ids: vec![],
+            display_picked: None,
             client_inputs: Default::default(),
             client_edit: None,
             key_inputs: Default::default(),
@@ -686,10 +720,12 @@ impl App {
         };
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
-        crate::camera::on_device_change(|| {
+        let changed = || {
             DEVICES_CHANGED.store(true, Ordering::SeqCst);
             wake();
-        });
+        };
+        crate::camera::on_device_change(changed);
+        macos::on_screens_change(changed);
         App {
             gpu: None,
             main: None,
@@ -909,16 +945,23 @@ impl App {
         // A display that was unplugged falls back to the main one.
         let mut settings = self.st.settings.clone();
         let mut warning = None;
-        let count = crate::screen::displays().map(|d| d.len()).unwrap_or(0);
-        if count > 0 && settings.window.is_none() && settings.display > count {
-            // Not while people are watching: the other display isn't what was
-            // picked to be seen.
-            if self.st.streaming() {
-                anyhow::bail!("display {} is not connected", settings.display);
+        let connected: Vec<u32> = crate::screen::displays().unwrap_or_default().iter().map(|d| d.id).collect();
+        if !connected.is_empty() && settings.window.is_none() {
+            let listed = if self.st.display_ids.is_empty() { &connected } else { &self.st.display_ids };
+            match find_display(&connected, listed, settings.display, self.st.display_picked) {
+                Some((now, id)) => {
+                    self.st.display_picked = Some((settings.display, id));
+                    settings.display = now;
+                }
+                // Not while people are watching: another display isn't what
+                // was picked to be seen.
+                None if self.st.streaming() => anyhow::bail!("the display you picked isn't connected. Connect it, or pick another one"),
+                None => {
+                    warning = Some("The display you picked isn't connected; using display 1".to_string());
+                    settings.display = 1;
+                    eprintln!("rec: warning: {}", warning.as_deref().unwrap_or_default());
+                }
             }
-            warning = Some(format!("Display {} not connected; using display 1", settings.display));
-            settings.display = 1;
-            eprintln!("rec: warning: {}", warning.as_deref().unwrap_or_default());
         }
         let mut args = settings.record_args(output);
         // The camera's saved adjustments, from its first frame (they follow
@@ -1507,6 +1550,12 @@ impl App {
     }
 
     fn start_recording(&mut self) {
+        // The stream holds its last picture while the capture is down. A new
+        // session would take even that away.
+        if self.st.streaming() && self.st.interrupted.is_some() {
+            self.st.error = Some("Could not start recording: the screen capture is down. Try again once it is back".into());
+            return;
+        }
         // One capture session at a time: the recording feeds the preview,
         // and takes over its camera (already exposed for the room).
         let mut cam = self.st.spare_cam.take();
@@ -2376,8 +2425,17 @@ impl SelfTest {
                         }
                         println!("selftest: status={:?} error={:?}", l.status, l.error);
                     });
-                    push(Cmd::Quit);
+                    // Signed out, then in again and changed their mind: no
+                    // sign-in may be left.
+                    app.st.accounts.sign_out(Service::Twitch);
+                    app.st.accounts.sign_in(Service::Twitch, |_| {});
+                    app.st.accounts.cancel_sign_in(Service::Twitch);
                     self.step = 5;
+                    self.t0 = Some(Instant::now());
+                }
+                5 if t > 2.0 => {
+                    push(Cmd::Quit);
+                    self.step = 6;
                 }
                 _ => {}
             }
@@ -2653,6 +2711,31 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_keeps_its_identity() {
+        let (external, laptop, tv) = (7, 1, 9);
+        let listed = [external, laptop, tv];
+        assert_eq!(find_display(&listed, &listed, 1, None), Some((1, external)));
+        // The external one is unplugged: number 1 is the laptop's now, and
+        // that isn't what was picked.
+        assert_eq!(find_display(&[laptop, tv], &listed, 1, Some((1, external))), None);
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 1, Some((1, external))), None, "also with a fresh list");
+        // The others only change their numbers.
+        assert_eq!(find_display(&[laptop, tv], &listed, 3, Some((3, tv))), Some((2, tv)));
+        // Back again, in another order.
+        assert_eq!(find_display(&[laptop, external], &listed, 1, Some((1, external))), Some((2, external)));
+        // Picking another one from the list replaces it.
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 2, Some((1, external))), Some((2, tv)));
+        assert_eq!(find_display(&[laptop], &[laptop], 4, None), None);
+        assert_eq!(find_display(&[], &[], 0, None), None);
+        // The setting follows it: gone, back in another place, then picked anew.
+        assert_eq!(new_number(&[laptop, tv], 1, Some((1, external))), Some(0));
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 0, Some((0, external))), None);
+        assert_eq!(new_number(&[laptop, tv, external], 0, Some((0, external))), Some(3));
+        assert_eq!(new_number(&[laptop, tv], 2, Some((1, external))), None);
+        assert_eq!(new_number(&[], 1, Some((1, external))), None, "the list couldn't be read");
+    }
 
     #[test]
     fn talking_while_muted_is_told_once() {

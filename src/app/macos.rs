@@ -102,6 +102,22 @@ pub fn set_floating(window: &Window, on: bool) {
     w.setCollectionBehavior(if on { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default });
 }
 
+/// Call `f` on the main queue whenever a display is connected, disconnected
+/// or changes. The observer lives for the process.
+pub fn on_screens_change(f: impl Fn() + 'static) {
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+    let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| f());
+    let token = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    std::mem::forget(token);
+}
+
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
     // With the self-tests' stand-in APIs, visit the page without a browser.

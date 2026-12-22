@@ -80,7 +80,7 @@ impl Shot {
         let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
         std::fs::create_dir_all(&self.dir)?;
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        write!(f, "P6 {w} {h} 255\n")?;
+        writeln!(f, "P6 {w} {h} 255")?;
         for row in data.chunks(stride as usize) {
             for p in row[..w as usize * 4].chunks(4) {
                 f.write_all(&if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] })?;

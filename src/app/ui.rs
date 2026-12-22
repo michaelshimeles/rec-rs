@@ -699,7 +699,10 @@ fn sources(ui: &mut Ui, st: &mut State) {
 
     w::header(ui, Icon::Display, "Screen");
     w::card(ui, |ui| {
-        let displays: Vec<(usize, String)> = st.displays.iter().enumerate().map(|(i, d)| (i + 1, d.clone())).collect();
+        let mut displays: Vec<(usize, String)> = st.displays.iter().enumerate().map(|(i, d)| (i + 1, d.clone())).collect();
+        if s.display == 0 {
+            displays.push((0, "Your display (not connected)".into()));
+        }
         combo(ui, "display", &mut s.display, &displays, idle);
         let mut targets: Vec<(Option<u32>, String)> = vec![(None, "Entire display".into())];
         targets.extend(st.windows.iter().map(|(id, l)| (Some(*id), l.clone())));
@@ -1217,19 +1220,19 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
             continue;
         }
         // With a signed-in account Rec fetches the key itself.
-        if let Some(service) = Service::of(&d.dest) {
-            if account_row(ui, st, service, !busy) {
-                if service == Service::YouTube {
-                    w::field(ui, "Visible to", 72.0, |ui| {
-                        let opts: Vec<(Visibility, String)> = Visibility::ALL.iter().map(|(v, l)| (*v, l.to_string())).collect();
-                        combo(ui, "visibility", &mut s.youtube_visibility, &opts, !busy);
-                    });
-                }
-                if service == Service::X {
-                    w::row(ui, "Announce in a post", |ui| w::switch(ui, &mut s.x_post, !busy)).on_hover_text("X posts a link to the stream from your account");
-                }
-                continue;
+        if let Some(service) = Service::of(&d.dest)
+            && account_row(ui, st, service, !busy)
+        {
+            if service == Service::YouTube {
+                w::field(ui, "Visible to", 72.0, |ui| {
+                    let opts: Vec<(Visibility, String)> = Visibility::ALL.iter().map(|(v, l)| (*v, l.to_string())).collect();
+                    combo(ui, "visibility", &mut s.youtube_visibility, &opts, !busy);
+                });
             }
+            if service == Service::X {
+                w::row(ui, "Announce in a post", |ui| w::switch(ui, &mut s.x_post, !busy)).on_hover_text("X posts a link to the stream from your account");
+            }
+            continue;
         }
         // The key goes to the Keychain (per destination URL), never to settings.
         let whip = url.starts_with("http");
