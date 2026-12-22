@@ -516,6 +516,13 @@ fn new_number(ids: &[u32], old: usize, picked: Option<(usize, u32)>) -> Option<u
     Some(ids.iter().position(|d| *d == id).map_or(0, |i| i + 1))
 }
 
+/// The number of the display that Rec up to 0.1.3 called `old`, its place in
+/// macOS's list. An update must not switch anyone to another screen. `listed`
+/// has those places in today's order. The number stays if it isn't connected.
+fn number_from_listed(listed: &[usize], old: usize) -> usize {
+    listed.iter().position(|l| *l == old).map_or(old, |i| i + 1)
+}
+
 /// The number (from 1) of the display to capture now: `wanted` as the person
 /// picked it from `listed`, found again among the ones `connected` now (both
 /// are IDs). `picked` is what an earlier capture settled on. None: it isn't
@@ -615,11 +622,21 @@ const RETRY_MAX: Duration = Duration::from_secs(15);
 /// A stream or the screen capture may be down this long before Rec says so.
 const OUTAGE_GRACE: Duration = Duration::from_secs(5);
 
-fn load_devices(st: &mut State) {
-    let displays = crate::screen::displays().unwrap_or_default();
+/// Fill the display picker, and keep the setting on the display it was on.
+fn list_displays(st: &mut State, displays: &[crate::screen::DisplayInfo]) {
     st.displays = displays.iter().enumerate().map(|(i, d)| format!("Display {} — {}×{}", i + 1, d.pixels.0, d.pixels.1)).collect();
     st.display_ids = displays.iter().map(|d| d.id).collect();
+    if !st.settings.main_display_first && !displays.is_empty() {
+        let listed: Vec<usize> = displays.iter().map(|d| d.listed).collect();
+        st.settings.display = number_from_listed(&listed, st.settings.display);
+        st.settings.main_display_first = true;
+        let _ = st.settings.save();
+    }
     renumber_display(st);
+}
+
+fn load_devices(st: &mut State) {
+    list_displays(st, &crate::screen::displays().unwrap_or_default());
     let windows = crate::screen::windows().unwrap_or_default();
     let label = |w: &crate::screen::WindowInfo| format!("{} — {}", w.app, w.title);
     st.windows = windows.iter().filter(|w| !w.title.is_empty()).map(|w| (w.id, label(w))).collect();
@@ -942,13 +959,17 @@ impl App {
     }
 
     fn options(&mut self, output: Option<&std::path::Path>) -> Result<(record::Options, Option<crate::screen::Target>)> {
+        let displays = crate::screen::displays().unwrap_or_default();
+        // Nothing could be listed before Screen Recording was allowed.
+        if self.st.display_ids.is_empty() {
+            list_displays(&mut self.st, &displays);
+        }
         // A display that was unplugged falls back to the main one.
         let mut settings = self.st.settings.clone();
         let mut warning = None;
-        let connected: Vec<u32> = crate::screen::displays().unwrap_or_default().iter().map(|d| d.id).collect();
+        let connected: Vec<u32> = displays.iter().map(|d| d.id).collect();
         if !connected.is_empty() && settings.window.is_none() {
-            let listed = if self.st.display_ids.is_empty() { &connected } else { &self.st.display_ids };
-            match find_display(&connected, listed, settings.display, self.st.display_picked) {
+            match find_display(&connected, &self.st.display_ids, settings.display, self.st.display_picked) {
                 Some((now, id)) => {
                     self.st.display_picked = Some((settings.display, id));
                     settings.display = now;
@@ -2231,6 +2252,9 @@ impl SelfTest {
         if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("live") {
             let streaming = !app.st.settings.stream_urls().is_empty();
             let live = app.st.streams.iter().filter(|s| s.status.as_ref().is_some_and(|s| s.live)).count();
+            // Go Live makes the streams in the background, so there are none
+            // for a moment.
+            let all_live = live == app.st.settings.stream_urls().len();
             match self.step {
                 0 if t > 2.0 => {
                     println!("selftest: replay on={}", app.st.replay_stats.is_some());
@@ -2241,7 +2265,7 @@ impl SelfTest {
                 }
                 // The window stays open until t = 6 s, so the live state
                 // can be looked at.
-                1 if live == app.st.streams.len() || t > 6.0 => {
+                1 if all_live || t > 6.0 => {
                     println!("selftest: live on {live} of {} destinations, window open, error={:?}", app.st.streams.len(), app.st.error);
                     self.step = 2;
                 }
@@ -2711,6 +2735,17 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_the_same_display() {
+        // macOS lists the external display first, the main one second.
+        let listed = [2, 1, 3];
+        assert_eq!(number_from_listed(&listed, 1), 2, "still the external one");
+        assert_eq!(number_from_listed(&listed, 2), 1, "still the main one");
+        assert_eq!(number_from_listed(&listed, 3), 3);
+        assert_eq!(number_from_listed(&listed, 4), 4, "not connected");
+        assert_eq!(number_from_listed(&[1], 1), 1);
+    }
 
     #[test]
     fn a_display_keeps_its_identity() {
