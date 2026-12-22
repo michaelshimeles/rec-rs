@@ -555,16 +555,20 @@ pub fn redact(text: &str, secret: &str) -> String {
     if secret.len() < 4 { text.to_string() } else { text.replace(secret, "••••") }
 }
 
-/// Services with one ingest URL for everyone: (id, name, RTMPS URL). Kick's
-/// is the one its help center gives for every channel.
-pub const SERVICES: [(&str, &str, &str); 3] = [
+/// Services: (id, name, RTMPS URL). YouTube, Twitch and Kick have one
+/// ingest URL for everyone (Kick's is the one its help center gives for
+/// every channel). X gives each source its server: this is the one new
+/// sources get, and sources made before 31 October 2026 have another, so
+/// the app lets you change it (`StreamDest::server`).
+pub const SERVICES: [(&str, &str, &str); 4] = [
     ("youtube", "YouTube", "rtmps://a.rtmps.youtube.com:443/live2"),
     ("twitch", "Twitch", "rtmps://live.twitch.tv:443/app"),
     ("kick", "Kick", "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app"),
+    ("x", "X", "rtmps://a.live.x.com:443/x"),
 ];
 
 /// Stream URL for a destination: a service id (`youtube`, `twitch`,
-/// `kick`) expands to its RTMPS ingest URL; anything else is used as given.
+/// `kick`, `x`) expands to its RTMPS ingest URL; anything else is used as given.
 pub fn destination_url(dest: &str) -> String {
     let dest = dest.trim();
     SERVICES.iter().find(|(id, ..)| dest.eq_ignore_ascii_case(id)).map_or_else(|| dest.to_string(), |(.., url)| url.to_string())
@@ -575,6 +579,7 @@ pub fn destination_url(dest: &str) -> String {
 pub fn destination_name(url: &str) -> String {
     match SERVICES.iter().find(|(.., u)| *u == url) {
         Some((_, name, _)) => name.to_string(),
+        None if platform(url) == Platform::X => "X".into(),
         None => host(url),
     }
 }
@@ -585,6 +590,7 @@ pub enum Platform {
     YouTube,
     Twitch,
     Kick,
+    X,
     Other,
 }
 
@@ -601,6 +607,9 @@ pub fn platform(url: &str) -> Platform {
         Platform::Kick
     } else if h.ends_with("twitch.tv") || h.ends_with("contribute.live-video.net") {
         Platform::Twitch
+    } else if h.ends_with(".x.com") || h.ends_with(".pscp.tv") {
+        // Older sources ingest on Periscope's servers.
+        Platform::X
     } else {
         Platform::Other
     }
@@ -613,6 +622,8 @@ pub fn platform(url: &str) -> Platform {
 ///   a quarter less (2160p 35/25 Mb/s).
 /// - Twitch: H.264 only, at most 1080p60 and 6 Mb/s (its ingest limits).
 /// - Kick: H.264 only, at most 1080p60 and 8 Mb/s (its encoder requirements).
+/// - X: H.264 only, at most 4K60 and 40 Mb/s, and it recommends 12 Mb/s for
+///   1080p60 (Live Studio's encoder settings).
 pub fn preset(p: Platform, height: usize, fps: u32, hevc: bool) -> (u32, usize, bool) {
     // [H.264 60 fps, H.264 30 fps, HEVC 60 fps, HEVC 30 fps]
     let row = match height {
@@ -625,6 +636,7 @@ pub fn preset(p: Platform, height: usize, fps: u32, hevc: bool) -> (u32, usize, 
     match p {
         Platform::Twitch => (row[i].min(6_000), height.min(1080), false),
         Platform::Kick => (row[i].min(8_000), height.min(1080), false),
+        Platform::X => (row[i].min(40_000), height.min(2160), false),
         _ if hevc => (row[2 + i], height, true),
         _ => (row[i], height, false),
     }
@@ -641,11 +653,19 @@ pub fn shared_preset(platforms: &[Platform], height: usize, fps: u32, codec: &st
         "h264" => false,
         _ => !platforms.is_empty() && platforms.iter().all(|p| *p == Platform::YouTube),
     };
+    // One that takes only H.264 decides it for all, and the bitrate with it.
+    let hevc = hevc && platforms.iter().all(|p| preset(*p, height, fps, true).2);
     platforms
         .iter()
         .map(|p| preset(*p, height, fps, hevc))
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2 && b.2))
         .unwrap_or_else(|| preset(Platform::Other, height, fps, hevc))
+}
+
+/// The live audio bitrate (kb/s) that every destination takes: `want`, or
+/// less. X accepts at most 128.
+pub fn shared_audio_kbps(platforms: &[Platform], want: u32) -> u32 {
+    if platforms.contains(&Platform::X) { want.min(128) } else { want }
 }
 
 /// (URL, key) for a destination: the key comes from $REC_STREAM_KEY or the
@@ -756,6 +776,12 @@ mod tests {
             assert_eq!(destination_name(url), name);
         }
         assert_eq!(platform(&destination_url("kick")), Platform::Kick);
+        // X's servers, whichever region or age the source has.
+        for url in ["rtmps://a.live.x.com:443/x", "rtmps://va.pscp.tv:443/x"] {
+            assert_eq!(platform(url), Platform::X);
+            assert_eq!(destination_name(url), "X");
+        }
+        assert_eq!(platform("rtmp://notx.com/live"), Platform::Other);
         // Twitch's own ingests on the same IVS domain stay Twitch.
         assert_eq!(platform("rtmps://ingest.global-contribute.live-video.net/app"), Platform::Twitch);
         assert_eq!(destination_url("rtmp://127.0.0.1/live"), "rtmp://127.0.0.1/live");
@@ -774,6 +800,13 @@ mod tests {
         // With Twitch and Kick: 1080p H.264 at Twitch's 6 Mb/s.
         assert_eq!(shared_preset(&[YouTube, Twitch, Kick], 2160, 60, "auto"), (6_000, 1080, false));
         assert_eq!(shared_preset(&[YouTube, Kick], 1440, 60, "hevc"), (8_000, 1080, false));
+        // X takes YouTube's H.264 numbers up to 40 Mb/s, never HEVC.
+        assert_eq!(shared_preset(&[X], 1080, 60, "auto"), (12_000, 1080, false));
+        assert_eq!(shared_preset(&[X, YouTube], 2160, 60, "hevc"), (40_000, 2160, false));
+        assert_eq!(shared_preset(&[X], 2160, 60, "h264"), (40_000, 2160, false));
+        assert_eq!(shared_audio_kbps(&[YouTube, X], 192), 128);
+        assert_eq!(shared_audio_kbps(&[YouTube, X], 96), 96);
+        assert_eq!(shared_audio_kbps(&[YouTube, Twitch], 192), 192);
         // A custom server with YouTube: auto stays H.264.
         assert_eq!(shared_preset(&[YouTube, Other], 1080, 30, "auto"), (10_000, 1080, false));
     }

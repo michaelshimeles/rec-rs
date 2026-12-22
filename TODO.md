@@ -26,9 +26,9 @@ Work from top to bottom. Each part ships as its own PR.
 
 ## 2. X
 
-- [ ] Add X next to YouTube, Twitch and Kick, with a field for its server URL and key.
-- [ ] Apply X's limits: H.264, 128 kb/s audio, at most 40 Mb/s video.
-- [ ] Remind the user to press Go Live in X's Live Studio too.
+- [x] Add X next to YouTube, Twitch and Kick, with a field for its server URL and key.
+- [x] Apply X's limits: H.264, 128 kb/s audio, at most 40 Mb/s video.
+- [x] Remind the user to press Go Live in X's Live Studio too.
 - [ ] Do a real test stream to X.
 
 ## 3. Sign in to YouTube and Twitch

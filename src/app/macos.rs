@@ -93,6 +93,13 @@ pub fn inset_traffic_lights(window: &Window, x: f64, bar_h: f64) {
 }
 
 
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    if let Some(u) = objc2_foundation::NSURL::URLWithString(&crate::util::ns(url)) {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&u);
+    }
+}
+
 /// Bring the app (an accessory app without a Dock icon) to the front.
 pub fn activate() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {

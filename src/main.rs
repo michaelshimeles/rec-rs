@@ -68,7 +68,7 @@ enum Cmd {
     /// key from stdin; never echoed or logged).
     StreamKey {
         /// Stream URL (rtmp://, rtmps://, https://.../whip) or a service:
-        /// youtube, twitch, kick.
+        /// youtube, twitch, kick, x.
         dest: String,
         /// Remove the stored key instead.
         #[arg(long)]
@@ -250,7 +250,7 @@ pub struct RecordArgs {
     #[arg(long, value_name = "SECS")]
     replay: Option<f64>,
     /// Stream to an RTMP(S) URL or a WHIP endpoint (http(s)://.../whip).
-    /// youtube, twitch and kick are shortcuts. Repeat it to stream to
+    /// youtube, twitch, kick and x are shortcuts. Repeat it to stream to
     /// several at once. The key comes from $REC_STREAM_KEY or the Keychain
     /// (`rec-rs stream-key URL`).
     #[arg(long, value_name = "URL")]
@@ -278,7 +278,7 @@ pub struct RecordArgs {
     live_resolution: String,
     /// Live video bitrate in kb/s. Default: the platform's recommendation
     /// for the size and frame rate (YouTube 4K60 45 Mb/s H.264 or 35 HEVC,
-    /// Twitch at most 6 Mb/s, Kick at most 8), else YouTube's. With several
+    /// Twitch at most 6 Mb/s, Kick at most 8, X at most 40), else YouTube's. With several
     /// destinations, the lowest of them.
     #[arg(long)]
     stream_bitrate: Option<u32>,
@@ -293,7 +293,8 @@ pub struct RecordArgs {
     /// Variable bitrate for the live encode (default: constant).
     #[arg(long)]
     vbr: bool,
-    /// Live audio bitrate in kb/s (AAC; Opus for WHIP).
+    /// Live audio bitrate in kb/s (AAC; Opus for WHIP), at most 128 when
+    /// streaming to X.
     #[arg(long, default_value_t = 192)]
     audio_bitrate: u32,
     /// System audio level in dB, in every track and the stream (-60 or
@@ -596,7 +597,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
             bitrate: kbps.clamp(500, 80_000) as u64 * 1000,
             keyframe_secs: a.keyframe.clamp(0.5, 4.0),
             cbr: !a.vbr,
-            audio_bitrate: a.audio_bitrate.clamp(64, 320) * 1000,
+            audio_bitrate: live::shared_audio_kbps(&platforms, a.audio_bitrate.clamp(64, 320)) * 1000,
             hevc,
         });
         if !a.quiet {

@@ -13,6 +13,7 @@ mod install;
 mod macos;
 mod menubar;
 mod preview;
+mod shot;
 mod theme;
 mod ui;
 mod updater;
@@ -397,6 +398,7 @@ struct App {
     awake: Option<crate::awake::DisplayAwake>,
     outages: alerts::Outages,
     disk_at: Option<Instant>,
+    shot: Option<shot::Shot>,
 }
 
 /// Longest wait between attempts to start a capture that failed.
@@ -531,6 +533,7 @@ impl App {
             awake: None,
             outages: Default::default(),
             disk_at: None,
+            shot: shot::Shot::from_env(),
         }
     }
 
@@ -1151,6 +1154,17 @@ impl App {
             t.step(self);
             self.selftest = Some(t);
         }
+        if let Some(shot) = self.shot.take_if(|s| self.launched.elapsed().as_secs_f64() > s.at)
+            && let Some(gpu) = &self.gpu
+        {
+            let st = &mut self.st;
+            if let Some(w) = &mut self.main {
+                shot.take(gpu, w, "main", |ui| ui::main_window(ui, st));
+            }
+            if let Some(w) = &mut self.settings_win {
+                shot.take(gpu, w, "settings", |ui| ui::settings_window(ui, st));
+            }
+        }
         if SIG_QUIT.swap(false, Ordering::SeqCst) {
             self.quit(el);
             return;
@@ -1297,62 +1311,77 @@ impl App {
         win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
         let ppp = out.pixels_per_point;
         let prims = win.ctx.tessellate(out.shapes, ppp);
-        // Upload every frame, even when the surface frame is skipped, or a
-        // later partial update targets a texture that was never allocated.
-        for (id, deltas) in &out.textures_delta.set {
-            for d in deltas {
-                win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
-            }
-        }
         let frame = match win.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             _ => {
                 win.surface.configure(&gpu.device, &win.config);
-                for id in &out.textures_delta.free {
-                    win.renderer.free_texture(id);
-                }
+                update_textures(gpu, win, &out.textures_delta);
                 return;
             }
         };
         let (x, y) = theme::TRAFFIC_LIGHTS;
         macos::inset_traffic_lights(&win.window, x, y);
         let view = frame.texture.create_view(&Default::default());
-        let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [win.config.width, win.config.height], pixels_per_point: ppp };
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        let extra = win.renderer.update_buffers(&gpu.device, &gpu.queue, &mut enc, &prims, &sd);
-        {
-            let bg = theme::palette(win.ctx.theme() == egui::Theme::Dark).window;
-            let [r, g, b, _] = bg.to_normalized_gamma_f32();
-            let mut pass = enc
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("egui"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            win.renderer.render(&mut pass, &prims, &sd);
-        }
-        gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+        let px = [win.config.width, win.config.height];
+        draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
         win.window.pre_present_notify();
         gpu.queue.present(frame);
-        for id in &out.textures_delta.free {
-            win.renderer.free_texture(id);
-        }
         // Drag the window by the toolbar (the titlebar is transparent).
         if ui::take_drag_request() {
             let _ = win.window.drag_window();
         }
+    }
+}
+
+/// Upload every frame's textures, even when the frame itself is skipped, or
+/// a later partial update targets a texture that was never allocated.
+fn update_textures(gpu: &Gpu, win: &mut Win, delta: &egui::TexturesDelta) {
+    for (id, deltas) in &delta.set {
+        for d in deltas {
+            win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
+        }
+    }
+    for id in &delta.free {
+        win.renderer.free_texture(id);
+    }
+}
+
+/// Draw one egui frame of `win` into `view`.
+fn draw(gpu: &Gpu, win: &mut Win, view: &wgpu::TextureView, px: [u32; 2], ppp: f32, prims: &[egui::ClippedPrimitive], delta: &egui::TexturesDelta) {
+    for (id, deltas) in &delta.set {
+        for d in deltas {
+            win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
+        }
+    }
+    let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: px, pixels_per_point: ppp };
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let extra = win.renderer.update_buffers(&gpu.device, &gpu.queue, &mut enc, prims, &sd);
+    {
+        let bg = theme::palette(win.ctx.theme() == egui::Theme::Dark).window;
+        let [r, g, b, _] = bg.to_normalized_gamma_f32();
+        let mut pass = enc
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+        win.renderer.render(&mut pass, prims, &sd);
+    }
+    gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+    for id in &delta.free {
+        win.renderer.free_texture(id);
     }
 }
 

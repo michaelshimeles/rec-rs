@@ -4,7 +4,7 @@ A simple, fast, reliable screen and camera recorder for macOS, written in Rust, 
 to OBS for recording YouTube videos. It records the screen, system audio, microphone and webcam
 into one `.mov` or `.mp4` that plays in QuickTime and imports into Final Cut, Premiere and
 DaVinci Resolve. It can also keep a **replay buffer** of the last seconds and **stream** over
-RTMP/RTMPS (YouTube, Twitch, Kick, any server) or WHIP (WebRTC) to as many destinations as you
+RTMP/RTMPS (YouTube, Twitch, Kick, X, any server) or WHIP (WebRTC) to as many destinations as you
 like at once, from one shared hardware encode, with or without recording.
 
 It can also write the screen and the camera as **separate files** at the same time, in sync, to
@@ -201,7 +201,7 @@ The **main window** contains:
   **Save Replay** or **⇧⌘S** from anywhere writes it to an MP4 in the output folder without
   stopping anything. ⇧⌘S is only taken while the buffer is on, because it is Save As in most
   apps.
-- **Stream**: a switch for each of YouTube, Twitch and Kick, plus **Add Server** for any other
+- **Stream**: a switch for each of YouTube, Twitch, Kick and X, plus **Add Server** for any other
   RTMP/RTMPS server or WHIP endpoint. **Go Live** streams to every destination that's on at
   once, and **Stop Streaming** stops them all. If one can't start (a missing key, say), none
   start. Each destination's stream key is typed once and stored in the Keychain (per
@@ -212,6 +212,11 @@ The **main window** contains:
   One encode feeds every destination, so it fits all of their limits: YouTube with Twitch
   streams 1080p H.264 at 6 Mb/s to both. The card shows the shared encode when more than one
   destination is on.
+
+  X needs a source: make one in [Live Studio](https://x.com/i/live-studio) and copy its key, and
+  its server URL if that differs from the one Rec fills in. (Sources from before November 2026
+  have another server.) X shows the stream once you also press Go Live there. It takes H.264 up to
+  40 Mb/s and at most 128 kb/s of audio, so Rec keeps to that.
 
   **Record when I go live** starts a recording with the stream, and Stop Streaming saves it.
 
@@ -318,15 +323,15 @@ frames, and pauses don't count.
 | `--test-pattern [--noise]` | | Synthetic source: the frame flashes white and the "system audio" beeps once a second, for self-tests and sync checks. Each frame also carries its capture time as a row of black and white blocks. |
 | `--test-camera[=letterbox]` | | A generated camera instead of the webcam (no Camera permission needed): 1280x720 at 30 fps, flashing white with the test pattern and carrying the same time code. `letterbox` sends a 720x1280 frame with a 16:9 picture and black bars, like a DJI Osmo Pocket 3 on a portrait format. |
 | `--replay SECS` | off | Keep the last 15–300 s of the live encode in memory; `rec-rs save-replay` writes them to an MP4 next to the output. |
-| `--stream DEST` | | Stream to `youtube`, `twitch`, `kick`, an `rtmp://`/`rtmps://` URL or a WHIP `http(s)://` URL. Repeatable: one encode feeds every destination. |
+| `--stream DEST` | | Stream to `youtube`, `twitch`, `kick`, `x`, an `rtmp://`/`rtmps://` URL or a WHIP `http(s)://` URL. Repeatable: one encode feeds every destination. |
 | `--split MINUTES` | off | Start a new file every so many minutes of recording: `NAME.mov`, `NAME-part2.mov` and so on, with nothing lost between them. |
 | `--no-record` | | Write no file (replay buffer and/or streaming only). |
 | `--live-resolution` | `1080p` | Live encode bounding size: the frame keeps its shape and is never above the capture. |
-| `--stream-bitrate` | platform preset | Live video kb/s. By default the platform's recommendation for the size and frame rate: YouTube 2160p60 45 Mb/s H.264 or 35 HEVC (2160p30 35/25, 1440p 24/16, 1080p 12/10); Twitch at most 6 Mb/s and 1080p; Kick at most 8 Mb/s and 1080p; others like YouTube. With several destinations, the lowest bitrate and size among them. |
+| `--stream-bitrate` | platform preset | Live video kb/s. By default the platform's recommendation for the size and frame rate: YouTube 2160p60 45 Mb/s H.264 or 35 HEVC (2160p30 35/25, 1440p 24/16, 1080p 12/10); Twitch at most 6 Mb/s and 1080p; Kick at most 8 Mb/s and 1080p; X H.264 up to 40 Mb/s; others like YouTube. With several destinations, the lowest bitrate and size among them. |
 | `--stream-codec` | `auto` | `auto` (HEVC when every destination is YouTube), `h264` or `hevc` (HEVC Main10 over enhanced RTMP or WHIP H.265; a server that refuses it gets H.264). |
 | `--keyframe` | `2` | Live keyframe interval in seconds (0.5–4). |
 | `--vbr` | CBR | Average bitrate instead of constant. |
-| `--audio-bitrate` | `192` | Live AAC/Opus kb/s. |
+| `--audio-bitrate` | `192` | Live AAC/Opus kb/s, at most 128 when X is among the destinations. |
 
 Other commands:
 
@@ -375,8 +380,8 @@ rec-rs record --no-record --stream rtmp://localhost/live --stream http://localho
   −13 ms (WHIP, of which 6.5 ms is the Opus pre-skip MediaMTX writes into its MP4). Restarting
   the server reconnects within a few seconds. In the app, one Go Live streams to two RTMP paths
   and a WHIP endpoint at once and keeps all three across a window close and a recording.
-  `scripts/selftest.sh` runs these checks when `mediamtx` is installed. YouTube, Twitch and
-  Kick use the same RTMPS path but were not streamed to in testing.
+  `scripts/selftest.sh` runs these checks when `mediamtx` is installed. YouTube, Twitch,
+  Kick and X use the same RTMPS path but were not streamed to in testing.
 
 ### Long recordings and streams
 
@@ -526,7 +531,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | Crash-safe files | ✅ hybrid/fragmented MP4 | ✅ fragments every 2 s |
 | Pause / resume | ✅ | ✅ sample-accurate, app and CLI; the pause is cut from the file, audio stays in sync |
 | Replay buffer | ✅ | ✅ 15–300 s in memory, ⇧⌘S or `save-replay` writes an MP4 without stopping, memory use shown |
-| Streaming | ✅ RTMP, WHIP, SRT, multitrack | ✅ RTMP/RTMPS (YouTube, Twitch, Kick, custom) and WHIP, any number at once from one encode and one Go Live, H.264 or HEVC Main10 (enhanced RTMP), platform bitrate presets up to 4K60, auto-reconnect, live status; key in the Keychain |
+| Streaming | ✅ RTMP, WHIP, SRT, multitrack | ✅ RTMP/RTMPS (YouTube, Twitch, Kick, X, custom) and WHIP, any number at once from one encode and one Go Live, H.264 or HEVC Main10 (enhanced RTMP), platform bitrate presets up to 4K60, auto-reconnect, live status; key in the Keychain |
 | Screen scaling | GPU bilinear/bicubic/Lanczos | ✅ native capture, Metal Lanczos per plane (5K→4K VMAF 100 vs 90 for ScreenCaptureKit) |
 | Live preview | ✅ | ✅ |
 | Level meters | ✅ | ✅ peak with hold, after the fader |

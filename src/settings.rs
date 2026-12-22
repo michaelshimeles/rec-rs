@@ -43,9 +43,33 @@ pub struct StreamDest {
     pub dest: String,
     /// Go Live streams to every enabled destination at once.
     pub enabled: bool,
+    /// The server to use for a service that gives each user their own (X).
+    /// Empty = the service's usual one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub server: String,
 }
 
 impl StreamDest {
+    pub fn new(dest: &str, enabled: bool) -> StreamDest {
+        StreamDest { dest: dest.into(), enabled, server: String::new() }
+    }
+
+    /// What to call it: the service's name, else the server's host.
+    pub fn name(&self) -> String {
+        match crate::live::SERVICES.iter().find(|(id, ..)| *id == self.dest) {
+            Some((_, name, _)) => name.to_string(),
+            None => crate::live::destination_name(&self.url()),
+        }
+    }
+
+    /// The ingest URL.
+    pub fn url(&self) -> String {
+        match self.server.trim() {
+            "" => crate::live::destination_url(&self.dest),
+            server => server.to_string(),
+        }
+    }
+
     pub fn is_service(&self) -> bool {
         crate::live::SERVICES.iter().any(|(id, ..)| *id == self.dest)
     }
@@ -209,7 +233,7 @@ impl Default for Settings {
             preview_low_power: false,
             replay_enabled: false,
             replay_secs: 60,
-            stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest { dest: id.to_string(), enabled: *id == "youtube" }).collect(),
+            stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest::new(id, *id == "youtube")).collect(),
             record_streams: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
@@ -272,7 +296,7 @@ impl Settings {
     /// name one `stream_dest` ("youtube", "twitch" or "custom" with
     /// `stream_custom_url`): that one becomes the only enabled destination.
     /// Every service is listed, in `live::SERVICES` order, before any
-    /// custom servers.
+    /// custom servers. A custom server that is X's becomes X.
     fn from_json(text: &str) -> Option<Settings> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
         let mut s: Settings = serde_json::from_value(v.clone()).ok()?;
@@ -284,17 +308,24 @@ impl Settings {
                 d.enabled = d.dest == old;
             }
             if old == "custom" && !custom.is_empty() {
-                s.stream_dests.push(StreamDest { dest: custom.to_string(), enabled: true });
+                s.stream_dests.push(StreamDest::new(custom, true));
             }
         }
         let mut dests: Vec<StreamDest> = crate::live::SERVICES
             .iter()
             .map(|(id, ..)| {
-                let saved = s.stream_dests.iter().find(|d| d.dest == *id);
-                StreamDest { dest: id.to_string(), enabled: saved.is_some_and(|d| d.enabled) }
+                s.stream_dests.iter().find(|d| d.dest == *id).cloned().unwrap_or_else(|| StreamDest::new(id, false))
             })
             .collect();
-        dests.extend(s.stream_dests.iter().filter(|d| !d.is_service()).cloned());
+        let has_x = s.stream_dests.iter().any(|d| d.dest == "x");
+        for d in s.stream_dests.iter().filter(|d| !d.is_service()) {
+            let x = dests.iter_mut().find(|x| x.dest == "x" && x.server.is_empty() && !x.enabled && !has_x);
+            match x.filter(|_| crate::live::platform(&d.dest) == crate::live::Platform::X) {
+                // Its key is stored under this URL.
+                Some(x) => (x.server, x.enabled) = (d.dest.trim().to_string(), d.enabled),
+                None => dests.push(d.clone()),
+            }
+        }
         s.stream_dests = dests;
         Some(s)
     }
@@ -419,7 +450,7 @@ impl Settings {
     pub fn stream_urls(&self) -> Vec<String> {
         let mut urls: Vec<String> = vec![];
         for d in self.stream_dests.iter().filter(|d| d.enabled) {
-            let url = crate::live::destination_url(&d.dest);
+            let url = d.url();
             if !url.is_empty() && !urls.contains(&url) {
                 urls.push(url);
             }
@@ -447,7 +478,7 @@ impl Settings {
             bitrate: bitrate as u64 * 1000,
             keyframe_secs: self.keyframe_secs.clamp(0.5, 4.0),
             cbr: self.stream_cbr,
-            audio_bitrate: self.stream_audio_kbps.clamp(64, 320) * 1000,
+            audio_bitrate: crate::live::shared_audio_kbps(&platforms, self.stream_audio_kbps.clamp(64, 320)) * 1000,
             hevc,
         }
     }
@@ -662,13 +693,32 @@ mod tests {
     fn every_service_is_listed_before_custom_servers() {
         let s = Settings::from_json(r#"{"stream_dests": [{"dest": "rtmp://a/live", "enabled": true}, {"dest": "kick", "enabled": true}]}"#).unwrap();
         let dests: Vec<&str> = s.stream_dests.iter().map(|d| d.dest.as_str()).collect();
-        assert_eq!(dests, ["youtube", "twitch", "kick", "rtmp://a/live"]);
+        assert_eq!(dests, ["youtube", "twitch", "kick", "x", "rtmp://a/live"]);
         assert_eq!(enabled(&s), ["kick", "rtmp://a/live"]);
+    }
+
+    /// X was a custom server before it had a row of its own. It keeps its
+    /// server, where its key is stored.
+    #[test]
+    fn a_custom_x_server_becomes_x() {
+        let s = Settings::from_json(
+            r#"{"stream_dests": [{"dest": "youtube", "enabled": true}, {"dest": "rtmps://va.pscp.tv:443/x", "enabled": true}, {"dest": "rtmp://a/live"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(enabled(&s), ["youtube", "x"]);
+        assert_eq!(s.stream_urls()[1], "rtmps://va.pscp.tv:443/x");
+        assert_eq!(s.stream_dests.len(), 5, "the other custom server stays");
+        // Saved and loaded again, nothing moves.
+        assert_eq!(Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        // The usual server isn't written down, so it can change later.
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("server"));
+        assert_eq!(StreamDest::new("x", true).url(), "rtmps://a.live.x.com:443/x");
+        assert_eq!(StreamDest { server: "rtmps://1.2.3.4/x".into(), ..StreamDest::new("x", true) }.name(), "X");
     }
 
     #[test]
     fn go_live_targets_every_enabled_destination_once() {
-        let d = |dest: &str, enabled| StreamDest { dest: dest.into(), enabled };
+        let d = StreamDest::new;
         let s = Settings {
             stream_dests: vec![
                 d("youtube", true),
@@ -689,7 +739,7 @@ mod tests {
         let only = |ids: &[&str]| Settings {
             fps: 60,
             live_resolution: "4k".into(),
-            stream_dests: ids.iter().map(|id| StreamDest { dest: id.to_string(), enabled: true }).collect(),
+            stream_dests: ids.iter().map(|id| StreamDest::new(id, true)).collect(),
             ..Default::default()
         };
         let c = only(&["youtube"]).live_config();
@@ -698,6 +748,9 @@ mod tests {
         assert_eq!((c.width, c.height, c.bitrate, c.hevc), (1920, 1080, 6_000_000, false));
         let c = only(&["youtube", "kick"]).live_config();
         assert_eq!((c.height, c.bitrate, c.hevc), (1080, 8_000_000, false));
+        assert_eq!(c.audio_bitrate, 192_000);
+        let c = only(&["youtube", "x"]).live_config();
+        assert_eq!((c.height, c.bitrate, c.hevc, c.audio_bitrate), (2160, 40_000_000, false, 128_000));
     }
 
     #[test]

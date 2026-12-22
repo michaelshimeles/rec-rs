@@ -1095,9 +1095,10 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         if i > 0 {
             w::divider(ui);
         }
-        let url = crate::live::destination_url(&d.dest);
+        let url = d.url();
+        let x = d.dest == "x";
         if d.is_service() {
-            w::row(ui, &crate::live::destination_name(&url), |ui| w::switch(ui, &mut d.enabled, !live));
+            w::row(ui, &d.name(), |ui| w::switch(ui, &mut d.enabled, !live));
         } else {
             let width = ui.available_width();
             ui.allocate_ui_with_layout(vec2(width, w::ROW_H), Layout::right_to_left(Align::Center), |ui| {
@@ -1121,7 +1122,19 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         on += 1;
         if live {
             stream_status(ui, st.streams.iter().find(|x| x.url == url));
+            if x {
+                x_studio(ui, "X shows it once you press Go Live in Live Studio.");
+            }
             continue;
+        }
+        if x {
+            x_studio(ui, "Make a source in Live Studio, then copy its server URL and key.");
+            let usual = crate::live::destination_url("x");
+            let mut server = url.clone();
+            let field = egui::TextEdit::singleline(&mut server).id_salt("x-server").margin(vec2(8.0, 4.0)).desired_width(ui.available_width());
+            if ui.add(field).on_hover_text("The source's server (RTMPS) URL. Sources from before November 2026 have another one.").changed() {
+                d.server = if server.trim() == usual { String::new() } else { server };
+            }
         }
         if url.is_empty() {
             blocker.get_or_insert_with(|| "Enter the server's URL".into());
@@ -1141,7 +1154,7 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
             });
         } else {
             if !whip {
-                blocker.get_or_insert_with(|| format!("Save the stream key for {}", crate::live::destination_name(&url)));
+                blocker.get_or_insert_with(|| format!("Save the stream key for {}", d.name()));
             }
             ui.horizontal(|ui| {
                 let bw = 52.0;
@@ -1165,7 +1178,7 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
     }
     w::divider(ui);
     if ui.add_enabled(!live, egui::Button::new("+ Add Server")).on_hover_text("Another platform's RTMP or RTMPS server, or a WHIP endpoint").clicked() {
-        s.stream_dests.push(StreamDest { dest: String::new(), enabled: true });
+        s.stream_dests.push(StreamDest::new("", true));
     }
     w::divider(ui);
     w::row(ui, "Record when I go live", |ui| w::switch(ui, &mut s.record_streams, !live))
@@ -1205,6 +1218,17 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
             ),
         );
     }
+}
+
+/// What to do in X's Live Studio, and the way there.
+fn x_studio(ui: &mut Ui, text: &str) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(egui::Button::new("Open").min_size(vec2(52.0, 24.0))).on_hover_text("Open Live Studio on x.com").clicked() {
+            super::macos::open_url("https://x.com/i/live-studio");
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| w::hint(ui, text));
+    });
 }
 
 /// A destination's status while live: time, rate and drops, or what it's
@@ -1400,20 +1424,6 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
                 }
             });
             ui.end_row();
-            ui.label("");
-            let c = s.live_config();
-            ui.label(
-                RichText::new(format!(
-                    "Up to {}x{} {} at {:.1} Mb/s (the frame keeps its shape, never above the recording size)",
-                    c.width,
-                    c.height,
-                    if c.hevc { "HEVC" } else { "H.264" },
-                    c.bitrate as f64 / 1e6
-                ))
-                .size(SECONDARY)
-                .color(theme::pal(ui).secondary),
-            );
-            ui.end_row();
             ui.label("Rate control");
             ui.checkbox(&mut s.stream_cbr, "Constant bitrate (CBR)");
             ui.end_row();
@@ -1426,6 +1436,19 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
             ui.end_row();
         });
     });
+    // Below the grid: a long line in it would widen the whole column.
+    let c = s.live_config();
+    w::hint(
+        ui,
+        &format!(
+            "Goes out at up to {}x{} {}, {:.1} Mb/s, with {} kb/s audio: what every platform you turned on accepts. The frame keeps its shape and is never larger than the recording.",
+            c.width,
+            c.height,
+            if c.hevc { "HEVC" } else { "H.264" },
+            c.bitrate as f64 / 1e6,
+            c.audio_bitrate / 1000,
+        ),
+    );
     if streaming {
         ui.label(RichText::new("Stop streaming to change the live encode.").size(SECONDARY).color(theme::pal(ui).secondary));
     }
