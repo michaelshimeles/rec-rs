@@ -20,7 +20,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output as RtcOutput, Rtc};
 
 use super::audio::AudioCodec;
-use super::rtmp::sleep_unless_stopped;
+use crate::util::sleep_unless_stopped;
 use super::{Formats, Output, OutputStatus, Packet};
 
 /// How long ICE + DTLS may take before the attempt counts as failed.

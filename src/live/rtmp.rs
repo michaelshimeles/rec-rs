@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::util::sleep_unless_stopped;
+
 use super::audio::{AAC_ASC, AudioCodec};
 use super::{Formats, Output, OutputStatus, Packet};
 
@@ -432,12 +434,21 @@ impl Conn {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut buf = [0u8; 8192];
         loop {
+            // A wrong key is met with silence (X) or a closed connection
+            // (Twitch) once we ask to publish.
+            let key = if what == "publish" { ". Check the stream key" } else { "" };
             if Instant::now() > deadline {
-                bail!("timed out waiting for {what}");
+                bail!("the server didn't answer ({what}){key}");
             }
-            let n = self.s.read(&mut buf).with_context(|| format!("waiting for {what}"))?;
+            let n = match self.s.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    bail!("the server didn't answer ({what}){key}")
+                }
+                Err(e) => return Err(e).with_context(|| format!("waiting for {what}")),
+            };
             if n == 0 {
-                bail!("server closed the connection while waiting for {what}");
+                bail!("the server closed the connection ({what}){key}");
             }
             for m in self.reader.feed(&buf[..n]) {
                 if m.typ == 4 && m.payload.len() >= 6 && u16::from_be_bytes([m.payload[0], m.payload[1]]) == 6 {
@@ -716,13 +727,6 @@ fn run(u: RtmpUrl, key: String, shared: Arc<(Mutex<Shared>, Condvar)>, stop: Arc
         }
     }
     lock.lock().unwrap().state = "stopped".into();
-}
-
-pub(super) fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
-    let end = Instant::now() + d;
-    while Instant::now() < end && !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 impl Output for RtmpOutput {

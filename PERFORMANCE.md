@@ -56,6 +56,34 @@ was closed with two 5K displays attached (clamshell mode; `AppleClamshellState =
 Soak 1, whose only stall was the encoder's (now handled), and soak 2, a clean 108,000 of
 108,000, are the representative runs. A clean webcam soak needs the lid open.
 
+## 6-hour runs (2026-12-22)
+
+`scripts/longrun.sh 21600 DIR` on an M1 Max that was also busy with other work: 1080p60 H.264 with
+the generated screen, camera and mic, three audio tracks and a stream to a local server. The
+capture stops every 45 minutes, as macOS sometimes does to it, and the server is down for 20 s
+every 100 minutes. These are generated sources, not a real screen, camera or mic.
+
+| | First run | After the fix |
+|---|---|---|
+| Frames written | 1,296,000 of 1,296,000 | 1,296,000 of 1,296,000 |
+| Repeated frames | 4,857 | 1,706 (0.13%) |
+| Picture still for over 0.2 s | 42 times, up to 8.08 s | 7 times, 1.02 s each |
+| Of those, planned capture stops | 7 | 7 |
+| Audio minus picture, start to end | +0.04 to +0.46 ms | +0.04 to +0.46 ms |
+| Memory, second quarter to last | 109 to 123 MB | 118 to 134 MB |
+| CPU, mean | 81% of one core | 95% of one core |
+
+- **The first run froze 35 times.** After a frame arrives late, Rec runs further behind for a few
+  seconds. It holds 7 frames, about 117 ms at 60 fps, and any further behind it dropped every
+  frame just before its time. A full queue is now thinned out evenly instead. The original code
+  had this too: one frame 220 ms late stopped the picture for 2.10 s, and now for less than 0.2 s.
+- **No dropped frames says little.** The first run dropped none. `scripts/stillcheck.py` reads the
+  capture time drawn in every frame and finds where the picture repeats.
+- **Memory** rises by about 5 MB an hour. The cause is probably the index of the file, which grows
+  with it. This wasn't confirmed.
+- All 7 capture stops recovered in the same file, and the stream reconnected after all 3 server
+  restarts.
+
 ## Single-run measurements (60 s each, after the fix)
 
 | Source | Resolution / codec | Frames | Dropped | Encoder-busy retries | CPU mean / max | Memory max |
@@ -400,6 +428,8 @@ preview_pixels -- --ignored --nocapture` with `REC_PV_SRC`, `REC_PV_OUT`,
 
 ```sh
 scripts/soak.sh 1800                    # 4K60 + webcam + mic + system audio, 30 min
+scripts/longrun.sh 21600 DIR            # 6 h with capture stops and server restarts (generated sources)
+scripts/stillcheck.py FILE              # where a test-pattern recording's picture stands still
 scripts/soak.sh 1800 -r 4k --no-mic     # screen + system audio only
 scripts/selftest.sh                     # includes sync, pause, audio-gap and app cases
 REC_DEBUG=1 dist/rec-rs record ...      # prints latencies, encoder retries, gaps filled, longest pacer pass

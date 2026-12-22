@@ -82,6 +82,36 @@ if scripts/trackcheck.py "$OUT/sep-pause-screen.mov" "$OUT/sep-pause-camera.mov"
 else
   echo "FAIL  separate-pause  (see $OUT/sep-pause.check)"; fail=$((fail+1))
 fi
+# Split: parts of 3 s hold every frame, and the audio of all three tracks
+# goes on at the exact sample.
+if "$REC" record -q --test-pattern --test-mic --split 0.05 -t 8 -o "$OUT/split.mov" >/dev/null 2>"$OUT/split.log" \
+   && scripts/partscheck.py "$OUT/split.mov" "$OUT/split-part2.mov" "$OUT/split-part3.mov" --frames 480 --tone-track 2 >"$OUT/split.check" 2>&1; then
+  echo "PASS  split  (480 frames in 3 parts, audio continuous)"; pass=$((pass+1))
+else
+  echo "FAIL  split  (see $OUT/split.log, $OUT/split.check)"; fail=$((fail+1))
+fi
+# The screen capture stops by itself after 4 s, as macOS does to it: the
+# same file goes on, at full length and in sync.
+if REC_SYNTH_INTERRUPT_EVERY=4 "$REC" record -q --test-pattern --test-mic -t 10 -o "$OUT/interrupt.mov" >/dev/null 2>"$OUT/interrupt.log" \
+   && grep -q 'screen capture is back' "$OUT/interrupt.log" \
+   && scripts/synccheck.py "$OUT/interrupt.mov" --audio 1 --max-ms 1 >"$OUT/interrupt.check" 2>&1 \
+   && [ "$(ffprobe -v error -select_streams v -show_entries stream=nb_frames -of csv=p=0 "$OUT/interrupt.mov")" = 600 ]; then
+  echo "PASS  interrupt  (the capture stopped twice; one file of 600 frames, in sync)"; pass=$((pass+1))
+else
+  echo "FAIL  interrupt  (see $OUT/interrupt.log, $OUT/interrupt.check)"; fail=$((fail+1))
+fi
+# A frame that arrives 220 ms late, which a busy Mac causes, leaves the
+# picture moving: it used to stand still for seconds afterwards.
+# Rec's own count of repeated frames must agree with the pictures.
+if REC_SYNTH_LATE_MS=220 "$REC" record --test-pattern --no-mic -t 12 -o "$OUT/late.mov" >/dev/null 2>"$OUT/late.log" \
+   && scripts/stillcheck.py "$OUT/late.mov" --max-frames 20 >"$OUT/late.check" 2>&1 \
+   && counted=$(sed -n 's/.*video frames, \([0-9]*\) duplicated.*/\1/p' "$OUT/late.log") \
+   && seen=$(sed -n '1s/.*frames, \([0-9]*\) repeat.*/\1/p' "$OUT/late.check") \
+   && [ $((counted - seen)) -le 3 ] && [ $((seen - counted)) -le 3 ]; then
+  echo "PASS  late-frame  ($(head -1 "$OUT/late.check"))"; pass=$((pass+1))
+else
+  echo "FAIL  late-frame  (see $OUT/late.log, $OUT/late.check)"; fail=$((fail+1))
+fi
 # The app with Separate files on: one recording writes both files.
 mkdir -p "$OUT/guisep"
 echo '{"scene": "screen-cam", "files": "separate", "mic_enabled": false}' >"$OUT/guisep/settings.json"
@@ -209,6 +239,67 @@ if command -v mediamtx >/dev/null; then
   done
 else
   echo "SKIP  stream-rtmp, stream-whip  (install mediamtx: brew install mediamtx)"; skip=$((skip+1))
+fi
+# The app, streaming and recording: the screen capture stops (both carry
+# on), or the recording fails (the stream carries on).
+if command -v mediamtx >/dev/null; then
+  for how in capture recording; do
+    I="$OUT/interrupt-$how"; mkdir -p "$I"; mediamtx_start "$I/mediamtx"
+    echo '{"scene": "screen", "mic_enabled": false, "stream_dests": [{"dest": "rtmp://127.0.0.1:19350/int", "enabled": true}]}' >"$I/settings.json"
+    [ $how = capture ] && want='after t=.* recording=true .*error=None' || want='after t=.* recording=false .*capturing=true'
+    if env $([ $how = recording ] && echo REC_SELFTEST_FAIL=1) REC_GUI_SELFTEST=interrupt REC_TEST_PATTERN=1 REC_GUI_BACKGROUND=1 \
+         REC_STREAM_KEY=selftest REC_OUTPUT_DIR="$I" REC_SETTINGS="$I/settings.json" "$REC" gui >"$I/app.log" 2>&1 \
+       && grep -q "$want" "$I/app.log" \
+       && rate=$(sed -n 's/.*after stream live=true .*bitrate=\(.*\)Mb.*/\1/p' "$I/app.log") \
+       && awk -v r="${rate:-0}" 'BEGIN { exit !(r > 1) }'; then
+      echo "PASS  app-$how-stops  (the stream carried on at $rate Mb/s)"; pass=$((pass+1))
+    else
+      echo "FAIL  app-$how-stops  (see $I/app.log)"; fail=$((fail+1))
+    fi
+    mediamtx_stop
+  done
+else
+  echo "SKIP  app-capture-stops, app-recording-stops  (install mediamtx)"; skip=$((skip+1))
+fi
+# Accounts and chat, against a stand-in for the platforms' APIs: sign in,
+# go live with the fetched keys, and one chat window through expired tokens
+# and dropped connections.
+if command -v mediamtx >/dev/null; then
+  if scripts/chatcheck.py "$REC" "$OUT/chat" >"$OUT/chat.check" 2>&1; then
+    echo "PASS  app-chat  (YouTube and Twitch in one window, $(grep -c '^ok' "$OUT/chat.check") checks)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-chat  (see $OUT/chat.check, $OUT/chat/app.log)"; fail=$((fail+1))
+  fi
+else
+  echo "SKIP  app-chat  (install mediamtx)"; skip=$((skip+1))
+fi
+# A whole stream: two platforms at their own quality, cards, a camera that
+# joins the recording, and one platform turned off and on.
+if command -v mediamtx >/dev/null; then
+  if scripts/golivecheck.py "$REC" "$OUT/golive" >"$OUT/golive.check" 2>&1; then
+    echo "PASS  app-golive  ($(grep -c '^ok' "$OUT/golive.check") checks)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-golive  (see $OUT/golive.check, $OUT/golive/app.log)"; fail=$((fail+1))
+  fi
+else
+  echo "SKIP  app-golive  (install mediamtx)"; skip=$((skip+1))
+fi
+# Going live and stopping at awkward moments never leaves a stream or a card
+# behind, or uncovers the screen.
+if command -v mediamtx >/dev/null; then
+  E="$OUT/edges"; mkdir -p "$E"; mediamtx_start "$E/mediamtx"
+  echo '{"scene": "screen", "mic_enabled": false, "start_with_card": true, "stream_dests": [{"dest": "youtube", "enabled": true, "server": "rtmp://127.0.0.1:19350/a"},
+    {"dest": "twitch", "enabled": true, "server": "rtmp://127.0.0.1:19350/b"}]}' >"$E/settings.json"
+  echo '{"rec-rs stream key/rtmp://127.0.0.1:19350/a": "k", "rec-rs stream key/rtmp://127.0.0.1:19350/b": "k"}' >"$E/secrets.json"
+  if REC_GUI_SELFTEST=edges REC_TEST_PATTERN=1 REC_GUI_BACKGROUND=1 REC_TEST_SECRETS="$E/secrets.json" REC_OUTPUT_DIR="$E" REC_SETTINGS="$E/settings.json" \
+       "$REC" gui >"$E/app.log" 2>&1 && ! grep -q 'selftest: BAD' "$E/app.log" && [ "$(grep -c 'selftest: ok' "$E/app.log")" = 8 ]; then
+    echo "PASS  app-edges  (8 awkward moments)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-edges  (see $E/app.log)"; fail=$((fail+1))
+  fi
+  mediamtx_stop
+else
+  echo "SKIP  app-edges  (install mediamtx)"; skip=$((skip+1))
 fi
 # Quit like the Dock does (-[NSApp terminate:]) mid-recording: the app must
 # finalize the file first. Screen only, no mic or camera.

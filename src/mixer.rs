@@ -302,12 +302,13 @@ impl Fader {
 /// Taps on each side of a resampled output sample.
 const HALF_TAPS: usize = 24;
 
-/// Streaming sinc resampler to 48 kHz for one source (e.g. a 44.1 kHz USB
+/// Streaming sinc resampler for one source, to 48 kHz for the mix (e.g. a 44.1 kHz USB
 /// mic or a 16/24 kHz Bluetooth headset). Kaiser-windowed sinc, low-passed
 /// below the lower Nyquist rate, with its filter history and fractional
 /// position carried across buffers, so buffer boundaries are seamless.
-struct Resampler {
+pub struct Resampler {
     from: f64,
+    to: f64,
     /// Input samples not yet fully used, starting at absolute input index
     /// `first`.
     hist: Vec<[f32; 2]>,
@@ -330,23 +331,23 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 impl Resampler {
-    fn new(from: f64, t0: f64) -> Self {
-        Resampler { from, hist: vec![], first: 0, pos: 0.0, t0, next_in: 0 }
+    pub fn new(from: f64, to: f64, t0: f64) -> Self {
+        Resampler { from, to, hist: vec![], first: 0, pos: 0.0, t0, next_in: 0 }
     }
 
     /// Resample a buffer starting at host time `pts`. Returns the output
     /// frames and the host time of the first one. A buffer that does not
     /// continue the stream (gap, overlap, rate change) restarts it.
-    fn push(&mut self, pts: f64, rate: f64, src: Vec<[f32; 2]>) -> (f64, Vec<[f32; 2]>) {
+    pub fn push(&mut self, pts: f64, rate: f64, src: Vec<[f32; 2]>) -> (f64, Vec<[f32; 2]>) {
         let expected = self.t0 + self.next_in as f64 / self.from;
         if rate != self.from || (pts - expected).abs() > SNAP as f64 / RATE {
-            *self = Resampler::new(rate, pts);
+            *self = Resampler::new(rate, self.to, pts);
         }
         self.next_in += src.len() as i64;
         self.hist.extend(src);
-        let step = self.from / RATE;
+        let step = self.from / self.to;
         // Cutoff (cycles per input sample): below both Nyquist rates.
-        let fc = 0.5 * (RATE / self.from).min(1.0) * 0.94;
+        let fc = 0.5 * (self.to / self.from).min(1.0) * 0.94;
         let beta = 8.0;
         let norm = bessel_i0(beta);
         let mut out = vec![];
@@ -440,7 +441,7 @@ impl Mixer {
             self.resamplers[i] = None;
             (pts, frames)
         } else {
-            self.resamplers[i].get_or_insert_with(|| Resampler::new(rate, pts)).push(pts, rate, frames)
+            self.resamplers[i].get_or_insert_with(|| Resampler::new(rate, RATE, pts)).push(pts, rate, frames)
         };
         if frames.is_empty() {
             return;
@@ -498,7 +499,11 @@ impl Mixer {
 
 /// 48 kHz interleaved stereo f32 PCM.
 pub fn stereo_format() -> CFRetained<CMAudioFormatDescription> {
-    audio_format(&AudioStreamBasicDescription {
+    audio_format(&stereo_asbd())
+}
+
+pub fn stereo_asbd() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
         mSampleRate: RATE,
         mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -508,7 +513,7 @@ pub fn stereo_format() -> CFRetained<CMAudioFormatDescription> {
         mChannelsPerFrame: 2,
         mBitsPerChannel: 32,
         mReserved: 0,
-    })
+    }
 }
 
 fn audio_format(asbd: &AudioStreamBasicDescription) -> CFRetained<CMAudioFormatDescription> {
@@ -533,6 +538,61 @@ fn audio_format(asbd: &AudioStreamBasicDescription) -> CFRetained<CMAudioFormatD
 pub fn pcm_buffer(fmt: &CMAudioFormatDescription, data: Vec<f32>, pts: CMTime) -> Option<CFRetained<CMSampleBuffer>> {
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
     sample_buffer(fmt, bytes, data.len() / 2, pts)
+}
+
+/// A PCM buffer's format: sample rate, channels and sample encoding.
+pub fn pcm_format(sb: &CMSampleBuffer) -> Option<AudioStreamBasicDescription> {
+    unsafe {
+        let fd = sb.format_description()?;
+        CMAudioFormatDescriptionGetStreamBasicDescription(&fd).as_ref().copied().filter(|a| a.mFormatID == kAudioFormatLinearPCM)
+    }
+}
+
+pub fn same_pcm(a: &AudioStreamBasicDescription, b: &AudioStreamBasicDescription) -> bool {
+    a.mSampleRate == b.mSampleRate && a.mChannelsPerFrame == b.mChannelsPerFrame && a.mBitsPerChannel == b.mBitsPerChannel && a.mFormatFlags == b.mFormatFlags
+}
+
+/// Stereo frames (at `asbd`'s sample rate) as a buffer in that format. One
+/// channel gets the average of both; channels past two are silent.
+pub fn pcm_in(asbd: &AudioStreamBasicDescription, frames: &[[f32; 2]], pts: CMTime) -> Option<CFRetained<CMSampleBuffer>> {
+    let fmt = Sample::of(asbd);
+    if fmt == Sample::Other || frames.is_empty() {
+        return None;
+    }
+    let channels = asbd.mChannelsPerFrame.max(1) as usize;
+    let size = fmt.size();
+    let mut data = vec![0u8; frames.len() * channels * size];
+    let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
+    for (f, fr) in frames.iter().enumerate() {
+        for c in 0..channels {
+            let v = match (channels, c) {
+                (1, _) => (fr[0] + fr[1]) / 2.0,
+                (_, 0 | 1) => fr[c],
+                _ => 0.0,
+            };
+            // Non-interleaved channels follow each other whole.
+            let at = if planar { (c * frames.len() + f) * size } else { (f * channels + c) * size };
+            unsafe { fmt.write(data.as_mut_ptr().add(at), v) };
+        }
+    }
+    sample_buffer(&audio_format(asbd), &data, frames.len(), pts)
+}
+
+/// 16-bit mono samples starting at `pts`, as many microphones send them.
+pub fn mono_i16_buffer(rate: f64, samples: &[f32], pts: CMTime) -> Option<CFRetained<CMSampleBuffer>> {
+    let fmt = audio_format(&AudioStreamBasicDescription {
+        mSampleRate: rate,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 2,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 2,
+        mChannelsPerFrame: 1,
+        mBitsPerChannel: 16,
+        mReserved: 0,
+    });
+    let data: Vec<u8> = samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+    sample_buffer(&fmt, &data, samples.len(), pts)
 }
 
 /// `frames` of PCM in `fmt`, copied from `data`, starting at `pts`.

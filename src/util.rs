@@ -44,6 +44,14 @@ pub fn secs(t: CMTime) -> f64 {
     unsafe { t.seconds() }
 }
 
+/// Sleep for `d`, or until `stop` is set.
+pub fn sleep_unless_stopped(stop: &std::sync::atomic::AtomicBool, d: std::time::Duration) {
+    let end = std::time::Instant::now() + d;
+    while std::time::Instant::now() < end && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Wrapper asserting a CoreFoundation/ObjC value may cross threads. All uses
 /// are serialized by a Mutex or are documented thread-safe CF types.
 pub struct SendBox<T>(pub T);

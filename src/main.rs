@@ -1,7 +1,13 @@
+mod accounts;
 mod app;
+mod awake;
 mod bars;
 mod camera;
+mod capture;
+mod card;
+mod chat;
 mod compose;
+mod disk;
 mod hotkey;
 mod live;
 mod look;
@@ -65,7 +71,7 @@ enum Cmd {
     /// key from stdin; never echoed or logged).
     StreamKey {
         /// Stream URL (rtmp://, rtmps://, https://.../whip) or a service:
-        /// youtube, twitch, kick.
+        /// youtube, twitch, kick, x.
         dest: String,
         /// Remove the stored key instead.
         #[arg(long)]
@@ -247,7 +253,7 @@ pub struct RecordArgs {
     #[arg(long, value_name = "SECS")]
     replay: Option<f64>,
     /// Stream to an RTMP(S) URL or a WHIP endpoint (http(s)://.../whip).
-    /// youtube, twitch and kick are shortcuts. Repeat it to stream to
+    /// youtube, twitch, kick and x are shortcuts. Repeat it to stream to
     /// several at once. The key comes from $REC_STREAM_KEY or the Keychain
     /// (`rec-rs stream-key URL`).
     #[arg(long, value_name = "URL")]
@@ -266,13 +272,21 @@ pub struct RecordArgs {
     /// With --separate: also write the composed video (the scene) to NAME.mov.
     #[arg(long, requires = "separate")]
     composed: bool,
+    /// Start a new file every MINUTES of recording, with nothing lost
+    /// between them: NAME.mov, NAME-part2.mov, NAME-part3.mov...
+    #[arg(long, value_name = "MINUTES")]
+    split: Option<f64>,
     /// Live encode (replay and streams) size.
     #[arg(long, default_value = "1080p")]
     live_resolution: String,
-    /// Live video bitrate in kb/s. Default: the platform's recommendation
+    /// Stream one encode to every destination, at the lowest of their
+    /// limits. By default each quality they need is encoded apart, so
+    /// Twitch's 6 Mb/s doesn't hold YouTube back.
+    #[arg(long)]
+    one_encode: bool,
+    /// Live video bitrate in kb/s. Default: each platform's recommendation
     /// for the size and frame rate (YouTube 4K60 45 Mb/s H.264 or 35 HEVC,
-    /// Twitch at most 6 Mb/s, Kick at most 8), else YouTube's. With several
-    /// destinations, the lowest of them.
+    /// Twitch at most 6 Mb/s, Kick at most 8, X at most 40), else YouTube's.
     #[arg(long)]
     stream_bitrate: Option<u32>,
     /// Live video codec: auto (HEVC when every destination is YouTube),
@@ -286,7 +300,8 @@ pub struct RecordArgs {
     /// Variable bitrate for the live encode (default: constant).
     #[arg(long)]
     vbr: bool,
-    /// Live audio bitrate in kb/s (AAC; Opus for WHIP).
+    /// Live audio bitrate in kb/s (AAC; Opus for WHIP), at most 128 when
+    /// streaming to X.
     #[arg(long, default_value_t = 192)]
     audio_bitrate: u32,
     /// System audio level in dB, in every track and the stream (-60 or
@@ -309,6 +324,10 @@ pub struct RecordArgs {
     /// With --test-pattern: add random noise blocks to stress the encoder.
     #[arg(long, requires = "test_pattern")]
     noise: bool,
+    /// With --test-pattern: a generated microphone (self-test; needs no
+    /// Microphone permission).
+    #[arg(long, requires = "test_pattern", hide = true)]
+    test_mic: bool,
     /// A generated camera instead of a webcam (self-test; needs no Camera
     /// permission): 1280x720 at 30 fps, flashing white with the test
     /// pattern. `letterbox` sends a 720x1280 frame with a 16:9 picture and
@@ -509,6 +528,7 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
         quiet: a.quiet,
         test_pattern: a.test_pattern.then_some(a.noise),
         files: separate::Files::from_flags(a.separate, a.composed),
+        test_mic: a.test_mic,
         test_camera: a.test_camera.as_deref().map(|k| k == "letterbox"),
         audio_layout: a.audio_tracks,
         volumes: [a.system_gain, a.mic_gain].map(|db| mixer::Volume { db, muted: false }),
@@ -517,9 +537,14 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
         system_offset_ms: a.system_audio_offset_ms,
         mic_offset_ms: a.mic_offset_ms,
         write: !a.no_record,
+        split: a.split.map(|m| m * 60.0),
+        card: None,
         live: None,
         streams: vec![],
     };
+    if a.split.is_some_and(|m| !(0.05..=24.0 * 60.0).contains(&m)) {
+        bail!("--split must be at most 1440 minutes (a day)");
+    }
     record::check_permissions(&opts)?;
     if !(1..=240).contains(&a.fps) || 60000 % a.fps != 0 {
         bail!("--fps must divide 60000 (e.g. 24, 25, 30, 50, 60, 120)");
@@ -570,35 +595,50 @@ pub fn prepare(a: RecordArgs) -> Result<(record::Options, Option<screen::Target>
     if a.replay.is_some() || !a.stream.is_empty() {
         let live = live::Live::new();
         let (lw, lh) = live_box(&a.live_resolution)?;
+        let config = |platforms: &[live::Platform]| {
+            let (preset_kbps, max_h, hevc) = live::shared_preset(platforms, lh.min(h), a.fps.min(60), &a.stream_codec);
+            let kbps = a.stream_bitrate.unwrap_or(preset_kbps);
+            let (lw, lh) = if lh.min(h) > max_h { (max_h * 16 / 9, max_h) } else { (lw.min(w), lh.min(h)) };
+            live::LiveConfig {
+                width: lw,
+                height: lh,
+                bitrate: kbps.clamp(500, 80_000) as u64 * 1000,
+                keyframe_secs: a.keyframe.clamp(0.5, 4.0),
+                cbr: !a.vbr,
+                audio_bitrate: live::shared_audio_kbps(platforms, a.audio_bitrate.clamp(64, 320)) * 1000,
+                hevc,
+            }
+        };
         let platforms: Vec<live::Platform> = a.stream.iter().map(|d| live::platform(&live::destination_url(d))).collect();
-        let (preset_kbps, max_h, hevc) = live::shared_preset(&platforms, lh.min(h), a.fps.min(60), &a.stream_codec);
-        let kbps = a.stream_bitrate.unwrap_or(preset_kbps);
-        let (lw, lh) = if lh.min(h) > max_h { (max_h * 16 / 9, max_h) } else { (lw.min(w), lh.min(h)) };
-        live.set_config(live::LiveConfig {
-            width: lw,
-            height: lh,
-            bitrate: kbps.clamp(500, 80_000) as u64 * 1000,
-            keyframe_secs: a.keyframe.clamp(0.5, 4.0),
-            cbr: !a.vbr,
-            audio_bitrate: a.audio_bitrate.clamp(64, 320) * 1000,
-            hevc,
-        });
+        for (dest, p) in a.stream.iter().zip(&platforms) {
+            let (url, key) = live::resolve_destination(dest)?;
+            opts.streams.push((url, key, if a.one_encode { config(&platforms) } else { config(&[*p]) }));
+        }
+        // The replay buffer shares the best of them.
+        let best = opts.streams.iter().map(|s| s.2.clone()).max_by_key(|c| (c.height, c.bitrate));
+        live.set_config(best.unwrap_or_else(|| config(&[])));
         if !a.quiet {
-            eprintln!(
-                "rec: live encode {lw}x{lh} {} {:.1} Mb/s, keyframe every {} s",
-                if hevc { "HEVC" } else { "H.264" },
-                kbps as f64 / 1000.0,
-                a.keyframe
-            );
+            let mut shown: Vec<live::LiveConfig> = vec![];
+            for c in opts.streams.iter().map(|s| s.2.clone()).chain([live.config()]) {
+                if shown.contains(&c) {
+                    continue;
+                }
+                eprintln!(
+                    "rec: live encode {}x{} {} {:.1} Mb/s, keyframe every {} s",
+                    c.width,
+                    c.height,
+                    if c.hevc { "HEVC" } else { "H.264" },
+                    c.bitrate as f64 / 1e6,
+                    a.keyframe
+                );
+                shown.push(c);
+            }
         }
         if let Some(secs) = a.replay {
             if !(15.0..=300.0).contains(&secs) {
                 bail!("--replay must be 15-300 seconds");
             }
             live.set_replay(Some(secs));
-        }
-        for dest in &a.stream {
-            opts.streams.push(live::resolve_destination(dest)?);
         }
         opts.live = Some(live);
     }
@@ -623,10 +663,11 @@ pub fn parse_record_args(args: &[&str]) -> Result<RecordArgs> {
 
 fn record(a: RecordArgs) -> Result<()> {
     let (opts, target) = prepare(a)?;
-    let files = separate::outputs(&opts.output, opts.files);
+    let separate = opts.files.separate();
     let quiet = opts.quiet;
     let wrote = opts.write;
     let stats = record::run(opts, target)?;
+    let files = &stats.files;
     if !wrote {
         if !quiet {
             eprintln!("rec: stopped ({} video frames, {} dropped)", stats.video_frames_out, stats.video_drops);
@@ -647,7 +688,7 @@ fn record(a: RecordArgs) -> Result<()> {
             stats.audio_drops,
             stats.audio_clipped_samples
         );
-        if files.len() > 1 {
+        if separate {
             eprintln!(
                 "rec: separate files: screen {} frames, camera {} frames, {} dropped",
                 stats.separate_frames[0], stats.separate_frames[1], stats.separate_drops
@@ -657,9 +698,10 @@ fn record(a: RecordArgs) -> Result<()> {
     if std::env::var_os("REC_DEBUG").is_some() {
         let avg = |sum: f64, n: u64| if n == 0 { 0.0 } else { sum / n as f64 * 1000.0 };
         eprintln!(
-            "rec: debug: encoder busy retries {}, audio gaps filled {}, longest pacer pass {:.1} ms",
+            "rec: debug: encoder busy retries {}, audio gaps filled {}, silence for absent sources {:.1} s, longest pacer pass {:.1} ms",
             stats.video_retries,
             stats.audio_gaps_filled,
+            stats.silence_secs,
             stats.pacer_max * 1000.0
         );
         eprintln!(
@@ -672,7 +714,7 @@ fn record(a: RecordArgs) -> Result<()> {
             stats.cam_frames_in
         );
     }
-    for f in &files {
+    for f in files {
         println!("{}", f.display());
     }
     Ok(())

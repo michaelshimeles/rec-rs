@@ -100,6 +100,10 @@ pub struct Stats {
     pub screen_latency_sum: f64,
     pub cam_latency_max: f64,
     pub cam_latency_sum: f64,
+    /// Seconds of silence written for a source that sent nothing.
+    pub silence_secs: f64,
+    /// Every file written, once the recording is finished.
+    pub files: Vec<PathBuf>,
 }
 
 /// Pause spans on the real frame grid, in slot indices `[pause, resume)`.
@@ -230,6 +234,108 @@ impl Out {
     }
 }
 
+/// The files of one part of a split recording: the composed video, and the
+/// screen's and the camera's own files.
+struct Part {
+    out: Option<Out>,
+    sep: Option<(Out, Out)>,
+}
+
+impl Part {
+    fn outs(&self) -> impl Iterator<Item = &Out> {
+        self.out.iter().chain(self.sep.iter().flat_map(|(s, c)| [s, c]))
+    }
+
+    fn into_outs(self) -> Vec<Out> {
+        self.out.into_iter().chain(self.sep.into_iter().flat_map(|(s, c)| [s, c])).collect()
+    }
+}
+
+/// Splitting a recording into parts. The next part's files open in the
+/// background ahead of time, so the change costs no frame: the video moves
+/// over at an exact frame, and the audio is cut at that same instant.
+struct Split {
+    /// Length of a part in frame slots.
+    every: i64,
+    base: PathBuf,
+    spec: VideoSpec,
+    layout: AudioLayout,
+    /// The current part's number, from 1.
+    number: u32,
+    /// Output slot where the next part starts.
+    at: i64,
+    next: Option<Part>,
+    opening: Option<mpsc::Receiver<Result<SendBox<Part>>>>,
+}
+
+/// A part whose video is complete, waiting for the last of its audio.
+struct Closing {
+    outs: Vec<Out>,
+    /// Its end on the output timeline, in TIMESCALE units.
+    end: i64,
+    /// Audio tracks [system, mic, mix] that have reached the end.
+    past: [bool; 3],
+    /// Host time the video left it.
+    since: f64,
+}
+
+/// A file being finalized: it is complete when the message arrives.
+type Finishing = (Out, mpsc::Receiver<()>);
+
+/// The next part's files open this long before it starts.
+const OPEN_AHEAD_SECS: i64 = 5;
+
+/// A finished part waits this long for audio that is still on its way.
+const AUDIO_TAIL_SECS: f64 = 3.0;
+
+/// A source that sends no audio for this long gets silence instead, up to
+/// one second ago, so tracks and streams stay whole while it is away.
+const AUDIO_AWAY_SECS: f64 = 2.0;
+
+/// As above for a source that hasn't sent anything yet (a Bluetooth mic
+/// takes a while to start).
+const AUDIO_START_SECS: f64 = 5.0;
+
+/// End `o` at `end` and finalize it in the background.
+fn finalize(o: Out, end: i64) -> Finishing {
+    unsafe {
+        o.writer.endSessionAtSourceTime(CMTime::new(end, TIMESCALE));
+        o.video.markAsFinished();
+        for a in [&o.sys, &o.mic, &o.mix_input].into_iter().flatten() {
+            a.markAsFinished();
+        }
+        let (tx, rx) = mpsc::channel();
+        let block = RcBlock::new(move || {
+            let _ = tx.send(());
+        });
+        o.writer.finishWritingWithCompletionHandler(&block);
+        (o, rx)
+    }
+}
+
+/// Wait for a finalized file. A recording of many hours can take a while,
+/// so this only gives up on a writer that stopped working.
+fn wait_finalized((o, rx): Finishing) -> std::result::Result<(), String> {
+    let began = std::time::Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if unsafe { o.writer.status() } != AVAssetWriterStatus::Writing || began.elapsed() > FINALIZE_MAX {
+                    break;
+                }
+            }
+        }
+    }
+    if unsafe { o.writer.status() } == AVAssetWriterStatus::Completed {
+        return Ok(());
+    }
+    Err(format!("{}: {}", file_name(&o.path), err_text(&o.writer)))
+}
+
+const FINALIZE_MAX: Duration = Duration::from_secs(30 * 60);
+
 /// Append audio buffer `b` to track `k` of `o`. AVAssetWriter lays a
 /// track's buffers end to end, so one the track refuses (input busy) would
 /// pull everything after it earlier, in that file only. The track owes it
@@ -322,6 +428,8 @@ pub struct Sink {
     live: Option<std::sync::Arc<crate::live::Live>>,
     screen_q: VecDeque<(f64, Pb)>,
     screen_last: Option<Pb>,
+    /// `screen_last` changed since the last slot (see `cap`).
+    screen_new: bool,
     cam_q: VecDeque<(f64, CamFrame)>,
     cam_last: Option<CamFrame>,
     compositor: Option<Compositor>,
@@ -338,6 +446,21 @@ pub struct Sink {
     pub stats: Stats,
     failed: Option<String>,
     levels: [f32; 2],
+    /// Host time up to which each source [system, mic] has sent audio.
+    audio_seen: [Option<f64>; 2],
+    /// Each source's first format. Its own track keeps it: audio in another
+    /// one (another mic took over) is converted.
+    stem_format: [Option<objc2_core_audio_types::AudioStreamBasicDescription>; 2],
+    stem_resampler: [Option<crate::mixer::Resampler>; 2],
+    /// Covers the picture and silences the mic while set.
+    card: Option<crate::card::Card>,
+    card_painter: Option<crate::card::Painter>,
+    volumes: [Volume; 2],
+    split: Option<Split>,
+    closing: Option<Closing>,
+    finishing: Vec<Finishing>,
+    /// The files of every part, in order.
+    files: Vec<PathBuf>,
 }
 
 unsafe impl Send for Sink {}
@@ -346,9 +469,10 @@ unsafe impl Send for Sink {}
 /// frames still land in their own slot.
 pub const LAG_SECS: f64 = 0.05;
 
-/// Frames buffered per source before the oldest are dropped.
-/// ScreenCaptureKit's queue depth is 8: hold at most 7, which covers the
-/// emission lag at 60 fps up to about 115 ms of continuous motion.
+/// Frames buffered per source before some are dropped. ScreenCaptureKit's
+/// queue depth is 8: hold at most 7, which covers the emission lag at 60 fps
+/// up to about 115 ms of continuous motion. Further behind, the picture runs
+/// at a lower frame rate (see `Sink::cap`).
 const QUEUE_MAX: usize = 7;
 
 /// How far behind its time a frame slot may fall while the encoder is busy
@@ -440,6 +564,7 @@ impl Sink {
             Some(p) => Some(open_output(p, v, system_audio, mic, layout)?),
             None => None,
         };
+        let files = path.map(Path::to_path_buf).into_iter().collect();
         let own_pool = if out.is_none() && compositor.is_some() {
             Some(make_pool(v.width, v.height, v.pixel_format))
         } else {
@@ -471,6 +596,7 @@ impl Sink {
             audio_offset: [0.0; 2],
             screen_q: VecDeque::new(),
             screen_last: None,
+            screen_new: false,
             cam_q: VecDeque::new(),
             cam_last: None,
             compositor,
@@ -482,7 +608,29 @@ impl Sink {
             stats: Stats::default(),
             failed: None,
             levels: [0.0; 2],
+            audio_seen: [None; 2],
+            stem_format: [None; 2],
+            stem_resampler: [None, None],
+            card: None,
+            card_painter: None,
+            volumes,
+            split: None,
+            closing: None,
+            finishing: vec![],
+            files,
         })
+    }
+
+    /// Start a new file every `secs` of output, named after `base` (see
+    /// `separate::part`), with nothing lost or repeated between them.
+    pub fn split_every(&mut self, secs: f64, base: &Path, v: &VideoSpec, layout: AudioLayout) {
+        let every = ((secs * self.fps as f64).round() as i64).max(self.fps);
+        self.split = Some(Split { every, base: base.to_path_buf(), spec: v.clone(), layout, number: 1, at: every, next: None, opening: None });
+    }
+
+    /// Every file written so far, in order.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
     }
 
     /// Peak levels [system, mic] since the last call (linear, 0..1),
@@ -494,9 +642,33 @@ impl Sink {
     /// Move the faders: the new levels apply to everything captured from
     /// now on, in every track and the live encode.
     pub fn set_volumes(&mut self, volumes: [Volume; 2]) {
+        self.volumes = volumes;
         for (i, v) in volumes.into_iter().enumerate() {
-            self.faders[i].set(v.gain());
+            // Nobody is heard from behind a card.
+            let covered = i == AudioKind::Mic as usize && self.card.is_some();
+            self.faders[i].set(if covered { 0.0 } else { v.gain() });
             self.meter_gain[i] = v.fader_gain();
+        }
+    }
+
+    /// Cover the picture with a card, or uncover it.
+    pub fn set_card(&mut self, card: Option<crate::card::Card>) {
+        self.card = card;
+        self.set_volumes(self.volumes);
+    }
+
+    /// Get ready for camera scenes in a session that began without a camera.
+    /// Its buffers can be Y'CbCr, which the compositor draws into as well.
+    pub fn add_compositor(&mut self, pip: crate::compose::PipSpec, adjust: &crate::look::Adjust) {
+        let (w, h, f) = self.out_spec;
+        let mut c = Compositor::new(w, h, pip);
+        c.set_adjust(adjust);
+        self.compositor = Some(c);
+        if self.out.is_none() && self.own_pool.is_none() {
+            self.own_pool = Some(make_pool(w, h, f));
+        }
+        if self.scaler.is_some() {
+            self.scaled_pool = Some(make_pool(w, h, f));
         }
     }
 
@@ -618,6 +790,7 @@ impl Sink {
                 return Err(e);
             }
         };
+        self.files.extend([screen.path.clone(), cam.to_path_buf()]);
         let cam = CamFile { path: cam.to_path_buf(), spec: v.clone(), out: None, render: crate::separate::CamRender::new(), mirror };
         self.sep = Some(Separate { screen, cam });
         Ok(())
@@ -648,6 +821,8 @@ impl Sink {
             pixel_format: PIX_BGRA,
             ..c.spec.clone()
         };
+        // Later parts keep the size the first one starts with.
+        c.spec = spec.clone();
         // One audio track: the mix, or the only source.
         match open_output(&c.path, &spec, sys, mic, AudioLayout::Mix) {
             Ok(o) => c.out = Some(o),
@@ -802,7 +977,7 @@ impl Sink {
         // Never hold more than a few ScreenCaptureKit surfaces (its queue
         // depth is 8).
         let due = self.due_time();
-        Self::cap(&mut self.screen_q, &mut self.screen_last, QUEUE_MAX, due);
+        self.screen_new |= Self::cap(&mut self.screen_q, &mut self.screen_last, QUEUE_MAX, due);
     }
 
     /// A camera frame captured at `pts`, with the black bars to crop off it.
@@ -842,6 +1017,8 @@ impl Sink {
         };
         let pts = unsafe { sb.presentation_time_stamp() };
         let i = (kind == AudioKind::Mic) as usize;
+        let sent = secs(pts) + unsafe { sb.num_samples() } as f64 / crate::mixer::pcm_format(sb).map_or(48000.0, |f| f.mSampleRate);
+        self.audio_seen[i] = Some(self.audio_seen[i].map_or(sent, |s| s.max(sent)));
         // When the sound was heard (see `set_audio_offsets`).
         let real_s = secs(pts);
         let pts_s = real_s + self.audio_offset[i];
@@ -888,29 +1065,54 @@ impl Sink {
         }
         let shift = off * self.tps();
         let out_s = pts_s + i0 as f64 / rate - shift as f64 / TIMESCALE as f64;
-        if let (Some(m), Some((_, rate, frames))) = (self.mixer.as_mut(), decoded) {
-            m.push(kind, out_s, rate, frames[i0.min(frames.len())..i1.min(frames.len())].to_vec());
+        let mut stem_frames = decoded.map(|(_, _, frames)| frames[i0.min(frames.len())..i1.min(frames.len())].to_vec());
+        if let Some(m) = self.mixer.as_mut()
+            && let Some(frames) = &stem_frames
+        {
+            m.push(kind, out_s, rate, frames.clone());
             self.drain_mix(false);
         }
         // This source's track, in every file that has one.
-        let k = (kind == AudioKind::Mic) as usize;
+        let k = i;
         if !self.outs().any(|o| o.track(k).is_some()) {
             return;
         }
-        // The track gets the faded audio in the device's own format.
-        let faded;
-        let sb = match &env {
-            Some(env) => match crate::mixer::scaled(sb, env) {
-                Some(b) => {
-                    faded = b;
-                    &*faded
-                }
-                None => {
-                    self.stats.audio_drops += 1;
-                    return;
-                }
-            },
-            None => sb,
+        let stem_frames = stem_frames.take();
+        // The track gets the faded audio in the device's own format, or in
+        // the first device's when another one took over.
+        let (own, mut i0, mut i1, mut out_s, mut real_s, mut rate) = (sb, i0, i1, out_s, real_s, rate);
+        let made;
+        let format = crate::mixer::pcm_format(own);
+        let first = *self.stem_format[i].get_or_insert_with(|| format.unwrap_or_else(crate::mixer::stereo_asbd));
+        let sb = if let (Some(f), Some(frames)) = (format, stem_frames)
+            && !crate::mixer::same_pcm(&f, &first)
+        {
+            let to = first.mSampleRate;
+            let (at, frames) = if f.mSampleRate == to {
+                (out_s, frames)
+            } else {
+                self.stem_resampler[i].get_or_insert_with(|| crate::mixer::Resampler::new(rate, to, out_s)).push(out_s, rate, frames)
+            };
+            let pts = unsafe { CMTime::with_seconds(at, 1_000_000_000) };
+            let Some(b) = crate::mixer::pcm_in(&first, &frames, pts) else { return };
+            (i0, i1, out_s, real_s, rate) = (0, frames.len(), at, at, to);
+            made = b;
+            &*made
+        } else {
+            self.stem_resampler[i] = None;
+            match &env {
+                Some(env) => match crate::mixer::scaled(own, env) {
+                    Some(b) => {
+                        made = b;
+                        &*made
+                    }
+                    None => {
+                        self.stats.audio_drops += 1;
+                        return;
+                    }
+                },
+                None => own,
+            }
         };
         // AVAssetWriter lays audio buffers end to end whatever their
         // timestamps say, so keep the track on the capture clock here: fill
@@ -918,7 +1120,7 @@ impl Sink {
         // an overlap, both sample-accurate. Error stays under SNAP_SECS.
         let start = self.audio_next[i].unwrap_or(t0 as f64 / TIMESCALE as f64);
         let gap = out_s - start;
-        let (mut i0, mut pad) = (i0, 0usize);
+        let mut pad = 0usize;
         if gap > SNAP_SECS {
             pad = (gap * rate).round() as usize;
         } else if gap < -SNAP_SECS {
@@ -928,10 +1130,12 @@ impl Sink {
             }
         }
         let at = |t: f64| unsafe { CMTime::new((t * TIMESCALE as f64).round() as i64, TIMESCALE) };
+        // Each buffer with the time the writer packs it at, whatever its
+        // timestamp.
         let mut bufs = vec![];
         if pad > 0 {
             match silence_like(sb, pad, at(start)) {
-                Some(b) => bufs.push(b),
+                Some(b) => bufs.push((start, b)),
                 None => {
                     self.stats.audio_drops += 1;
                     return;
@@ -939,19 +1143,17 @@ impl Sink {
             }
             self.stats.audio_gaps_filled += 1;
         }
-        // The writer packs this buffer at `start`, whatever its timestamp.
         let body_start = start + pad as f64 / rate;
         match retime(sb, i0, i1, ((real_s + i0 as f64 / rate - body_start) * TIMESCALE as f64).round() as i64) {
-            Some(b) => bufs.push(b),
+            Some(b) => bufs.push((body_start, b)),
             None => {
                 self.stats.audio_drops += 1;
                 return;
             }
         }
         self.audio_next[i] = Some(body_start + (i1 - i0) as f64 / rate);
-        for b in bufs {
-            let ok = self.outs().fold(true, |ok, o| append_audio(o, k, &b) & ok);
-            if ok {
+        for (start, b) in bufs {
+            if self.write_audio(k, &b, start, rate) {
                 match kind {
                     AudioKind::System => self.stats.audio_sys_buffers += 1,
                     AudioKind::Mic => self.stats.audio_mic_buffers += 1,
@@ -961,6 +1163,158 @@ impl Sink {
                 self.check_writer();
             }
         }
+    }
+
+    /// Append `b`, which starts at `start` on the output timeline, to track
+    /// `k` of every file. At a split it is cut on the exact sample: the
+    /// part that ended, the current one and the next each get their own
+    /// stretch of it.
+    fn write_audio(&mut self, k: usize, b: &CMSampleBuffer, start: f64, rate: f64) -> bool {
+        let n = unsafe { b.num_samples() } as usize;
+        let cut = |t: f64| (((t - start) * rate).round().max(0.0) as usize).min(n);
+        let from = self.closing.as_ref().map_or(0, |c| cut(c.end as f64 / TIMESCALE as f64));
+        let to = match &self.split {
+            Some(s) if s.next.is_some() => cut(self.slot_ticks(s.at) as f64 / TIMESCALE as f64),
+            _ => n,
+        };
+        let mut ok = true;
+        let piece = |i0: usize, i1: usize| if (i0, i1) == (0, n) { None } else { Some(retime(b, i0, i1, 0)) };
+        let mut write = |i0: usize, i1: usize, outs: &mut dyn Iterator<Item = &Out>| {
+            if i1 <= i0 {
+                return;
+            }
+            match piece(i0, i1) {
+                None => outs.for_each(|o| ok &= append_audio(o, k, b)),
+                Some(Some(p)) => outs.for_each(|o| ok &= append_audio(o, k, &p)),
+                Some(None) => ok = false,
+            }
+        };
+        if let Some(c) = &self.closing {
+            write(0, from, &mut c.outs.iter());
+        }
+        write(from, to.max(from), &mut self.outs());
+        if let Some(p) = self.split.as_ref().and_then(|s| s.next.as_ref()) {
+            write(to.max(from), n, &mut p.outs());
+        }
+        if let Some(c) = &mut self.closing
+            && from < n
+        {
+            c.past[k] = true;
+        }
+        ok
+    }
+
+    /// Give each source that has sent nothing for a while silence up to a
+    /// second ago: its track, the mix and the streams stay whole while the
+    /// screen capture restarts or a microphone is away.
+    fn fill_silence(&mut self, until: f64) {
+        for (i, kind) in [AudioKind::System, AudioKind::Mic].into_iter().enumerate() {
+            if !self.mix_sources[i] {
+                continue;
+            }
+            let start = self.t0.unwrap() as f64 / TIMESCALE as f64;
+            let away = if self.stem_format[i].is_some() { AUDIO_AWAY_SECS } else { AUDIO_START_SECS };
+            let from = self.audio_seen[i].unwrap_or(start);
+            if until - from <= away {
+                continue;
+            }
+            let format = self.stem_format[i].unwrap_or_else(crate::mixer::stereo_asbd);
+            let mut t = from;
+            while t < until - 1.0 - 1e-6 {
+                let n = ((until - 1.0 - t).min(1.0) * format.mSampleRate).round() as usize;
+                let pts = unsafe { CMTime::with_seconds(t, 1_000_000_000) };
+                let Some(b) = crate::mixer::pcm_in(&format, &vec![[0.0; 2]; n], pts) else { break };
+                self.push_audio(kind, &b);
+                t += n as f64 / format.mSampleRate;
+                self.stats.silence_secs += n as f64 / format.mSampleRate;
+            }
+        }
+    }
+
+    /// Open the next part's files ahead of time, and finish the last part
+    /// once its audio is in.
+    fn tend_parts(&mut self, now: f64) {
+        if let Some(c) = &self.closing {
+            let tracks = |k: usize| c.outs.iter().any(|o| o.track(k).is_some());
+            if (0..3).all(|k| c.past[k] || !tracks(k)) || now - c.since > AUDIO_TAIL_SECS {
+                let c = self.closing.take().unwrap();
+                self.finishing.extend(c.outs.into_iter().map(|o| finalize(o, c.end)));
+            }
+        }
+        // Let go of finished files that are fine; `finish` reports the rest.
+        self.finishing.retain(|(o, _)| unsafe { o.writer.status() } != AVAssetWriterStatus::Completed);
+        let [sys, mic] = self.mix_sources;
+        let (fps, slot, t0) = (self.fps, self.out_slot, self.t0.unwrap());
+        let tps = self.tps();
+        let (composed, cam) = (self.out.is_some(), self.sep.as_ref().map(|s| s.cam.spec.clone()));
+        let Some(s) = &mut self.split else { return };
+        if s.next.is_some() {
+            return;
+        }
+        match s.opening.as_ref().map(|rx| rx.try_recv()) {
+            None if slot >= s.at - OPEN_AHEAD_SECS * fps => {
+                let (tx, rx) = mpsc::channel();
+                let (base, spec, layout) = (crate::separate::part(&s.base, s.number + 1), s.spec.clone(), s.layout);
+                let open = move || -> Result<Part> {
+                    let out = if composed { Some(open_output(&base, &spec, sys, mic, layout)?) } else { None };
+                    let sep = match cam {
+                        Some(cam) => {
+                            let [screen_path, cam_path] = crate::separate::paths(&base);
+                            Some((open_output(&screen_path, &spec, sys, mic, layout)?, open_output(&cam_path, &cam, sys, mic, AudioLayout::Mix)?))
+                        }
+                        None => None,
+                    };
+                    Ok(Part { out, sep })
+                };
+                std::thread::spawn(move || {
+                    let _ = tx.send(objc2::rc::autoreleasepool(|_| open()).map(SendBox));
+                });
+                s.opening = Some(rx);
+            }
+            Some(Ok(Ok(part))) => {
+                s.opening = None;
+                // Audio runs ahead of the video, so the change is at least a
+                // second away.
+                s.at = s.at.max(slot + fps);
+                for o in part.0.outs() {
+                    unsafe { o.writer.startSessionAtSourceTime(CMTime::new(t0 + s.at * tps, TIMESCALE)) };
+                }
+                s.next = Some(part.0);
+            }
+            Some(Ok(Err(e))) => {
+                // The current file goes on; the next split tries again.
+                eprintln!("rec: could not start part {}: {e:#}; staying in the same file", s.number + 1);
+                s.opening = None;
+                s.at = slot + s.every;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => s.opening = None,
+            _ => {}
+        }
+    }
+
+    /// The video has reached the next part: it goes there from this slot on.
+    fn change_part(&mut self, now: f64) {
+        let Some(s) = &mut self.split else { return };
+        if self.out_slot < s.at {
+            return;
+        }
+        let Some(part) = s.next.take() else { return };
+        s.number += 1;
+        let at = s.at;
+        s.at += s.every;
+        self.files.extend(part.outs().map(|o| o.path.clone()));
+        let end = self.slot_ticks(at);
+        let mut outs: Vec<Out> = std::mem::replace(&mut self.out, part.out).into_iter().collect();
+        if let (Some(sep), Some((screen, cam))) = (&mut self.sep, part.sep) {
+            outs.push(std::mem::replace(&mut sep.screen, screen));
+            outs.extend(sep.cam.out.replace(cam));
+        }
+        // Parts are at least a second long, so an earlier one still waiting
+        // for audio has waited long enough.
+        if let Some(c) = self.closing.take() {
+            self.finishing.extend(c.outs.into_iter().map(|o| finalize(o, c.end)));
+        }
+        self.closing = Some(Closing { outs, end, past: [false; 3], since: now });
     }
 
     fn drain_mix(&mut self, flush: bool) {
@@ -974,7 +1328,8 @@ impl Sink {
         }
         self.stats.audio_clipped_samples = m.clipped;
         for buf in bufs {
-            if self.outs().fold(true, |ok, o| append_audio(o, 2, &buf) & ok) {
+            let start = secs(unsafe { buf.presentation_time_stamp() });
+            if self.write_audio(2, &buf, start, crate::mixer::RATE) {
                 self.stats.audio_mix_buffers += 1;
             } else {
                 self.stats.audio_drops += 1;
@@ -991,17 +1346,28 @@ impl Sink {
         }
     }
 
-    /// Bound a frame queue. A dropped frame becomes the current one only
-    /// if it is due by the next slot: when emission runs behind, a newer
-    /// frame must not be shown under an earlier timestamp (that put
-    /// content up to several frames early); it is skipped instead.
-    fn cap<T>(q: &mut VecDeque<(f64, T)>, last: &mut Option<T>, max: usize, due: f64) {
+    /// Bound a frame queue. Frames that are due by the next slot go first:
+    /// the newest of them is the current one. If the queue is still too long,
+    /// emission runs further behind than it can hold. It is then thinned out
+    /// where frames lie closest together, so the picture goes on at a lower
+    /// frame rate. (Dropping the oldest would drop every frame just before
+    /// its time, and the picture would stand still.) No frame is ever shown
+    /// before its time. Returns whether the current frame changed.
+    fn cap<T>(q: &mut VecDeque<(f64, T)>, last: &mut Option<T>, max: usize, due: f64) -> bool {
+        let mut changed = false;
         while q.len() > max {
-            let (pts, pb) = q.pop_front().unwrap();
-            if pts <= due || last.is_none() {
-                *last = Some(pb);
+            if q[0].0 <= due || last.is_none() {
+                *last = q.pop_front().map(|x| x.1);
+                changed = true;
+                continue;
             }
+            // Never the first, which is shown next, nor the newest, which the
+            // ones that follow are measured from.
+            let gap = |i: usize| q[i + 1].0 - q[i - 1].0;
+            let i = (1..q.len() - 1).min_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(0);
+            q.remove(i);
         }
+        changed
     }
 
     /// Pick the newest queued frame captured at or before `t`.
@@ -1040,12 +1406,19 @@ impl Sink {
         if self.t0.is_none() || self.failed.is_some() {
             return;
         }
+        self.fill_silence(until);
+        self.tend_parts(until);
         let half = 0.5 / self.fps as f64;
         loop {
             let slot = self.next_slot;
             let slot_t = self.slot_ticks(slot) as f64 / TIMESCALE as f64;
             if slot_t > until {
                 break;
+            }
+            // Only for a frame that will be written: the last one may be the
+            // last of its part.
+            if self.pauses.offset_at(slot as f64).is_some() && self.limit.is_none_or(|l| self.out_slot < l) {
+                self.change_part(until);
             }
             // Encoder busy (e.g. a GPU load spike): retry this slot later
             // unless it is already too far behind.
@@ -1055,7 +1428,8 @@ impl Sink {
             }
             let before = self.screen_q.len();
             Self::pick(&mut self.screen_q, &mut self.screen_last, slot_t + half);
-            let fresh = self.screen_q.len() != before;
+            // A full queue may have moved on to a new frame already.
+            let fresh = std::mem::take(&mut self.screen_new) | (self.screen_q.len() != before);
             Self::pick(&mut self.cam_q, &mut self.cam_last, slot_t + half);
             self.next_slot += 1;
             let write = self.pauses.offset_at(slot as f64).is_some() && self.limit.is_none_or(|l| self.out_slot < l);
@@ -1084,7 +1458,7 @@ impl Sink {
                     }
                 }
             }
-            if screen.is_none() && self.scene != Scene::Cam {
+            if screen.is_none() && self.scene != Scene::Cam && self.card.is_none() {
                 continue;
             }
             // A slot one file can't take is dropped from all of them, so
@@ -1117,8 +1491,16 @@ impl Sink {
             // The scene, composed: for the composed file, the preview and the
             // live encode (only for those two with separate files alone).
             let compose = self.out.is_some() || self.sep.is_none() || want_preview || want_live;
+            let covered = self.card.is_some() && compose;
+            let card = match &self.card {
+                Some(c) if compose => self.card_painter.get_or_insert_default().frame(c, slot_t, self.out_spec),
+                _ => None,
+            };
             let frame: Option<CFRetained<CVPixelBuffer>> = if !compose {
                 None
+            } else if covered {
+                // Without a card to show, nothing: never what it covers.
+                card
             } else if self.compositor.is_some() {
                 let Some(buf) = self.new_output_buffer() else {
                     if write {
@@ -1210,34 +1592,23 @@ impl Sink {
         self.emit_until(end);
         self.drain_mix(true);
         // Every file ends on the same frame. They are finalized together.
-        let end_t = unsafe { CMTime::new(self.slot_ticks(self.out_slot), TIMESCALE) };
-        let several = self.outs().count() > 1;
-        let mut pending = vec![];
-        for o in self.outs() {
-            unsafe {
-                o.writer.endSessionAtSourceTime(end_t);
-                o.video.markAsFinished();
-                for a in [&o.sys, &o.mic, &o.mix_input].into_iter().flatten() {
-                    a.markAsFinished();
-                }
-                let (tx, rx) = mpsc::channel();
-                let block = RcBlock::new(move || {
-                    let _ = tx.send(());
-                });
-                o.writer.finishWritingWithCompletionHandler(&block);
-                pending.push((o, rx));
+        let end_t = self.slot_ticks(self.out_slot);
+        // A part that was opened for later has nothing in it.
+        if let Some(s) = self.split.take() {
+            let unused = s.next.or_else(|| s.opening.and_then(|rx| rx.recv().ok()).and_then(|r| r.ok()).map(|p| p.0));
+            for o in unused.into_iter().flat_map(Part::into_outs) {
+                unsafe { o.writer.cancelWriting() };
+                let _ = std::fs::remove_file(&o.path);
             }
         }
-        let mut failures = vec![];
-        for (o, rx) in pending {
-            rx.recv_timeout(Duration::from_secs(60)).with_context(|| {
-                if several { format!("timed out finalizing {}", file_name(&o.path)) } else { "timed out finalizing movie".into() }
-            })?;
-            if unsafe { o.writer.status() } != AVAssetWriterStatus::Completed {
-                let e = err_text(&o.writer);
-                failures.push(if several { format!("{}: {e}", file_name(&o.path)) } else { e });
-            }
+        if let Some(c) = self.closing.take() {
+            self.finishing.extend(c.outs.into_iter().map(|o| finalize(o, c.end)));
         }
+        let mut pending = std::mem::take(&mut self.finishing);
+        let sep = self.sep.take().into_iter().flat_map(|s| [Some(s.screen), s.cam.out]).flatten();
+        pending.extend(self.out.take().into_iter().chain(sep).map(|o| finalize(o, end_t)));
+        self.stats.files = std::mem::take(&mut self.files);
+        let failures: Vec<String> = pending.into_iter().filter_map(|f| wait_finalized(f).err()).collect();
         if !failures.is_empty() {
             bail!("writing failed: {}", failures.join("; "));
         }
@@ -1579,6 +1950,44 @@ mod tests {
         assert_eq!(q.len(), 4);
     }
 
+    /// Show `n` frames of a 60 fps source while emission runs `lag` seconds
+    /// behind it, as it does for seconds after one late frame. Returns the
+    /// longest run of slots that showed the same picture, and how many
+    /// pictures were shown.
+    fn shown_behind(lag: f64, n: i64) -> (usize, usize) {
+        use super::*;
+        let v = VideoSpec { width: 64, height: 36, fps: 60, codec: Codec::H264, bitrate: 1_000_000, pixel_format: crate::util::PIX_BGRA };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let to = seen.clone();
+        // The preview gets every other slot, which is enough to see it move.
+        let show: PreviewFn = std::sync::Arc::new(move |b| to.lock().unwrap().push(CFRetained::as_ptr(&b).as_ptr() as usize));
+        let vols = [Volume { db: 0.0, muted: false }; 2];
+        let mut s = Sink::new(None, &v, false, false, AudioLayout::Both, vols, None, Scene::Screen, Some(show)).unwrap();
+        // Kept, so that no buffer is used twice.
+        let frames: Vec<_> = (0..n).map(|_| frame(64, 36)).collect();
+        for (i, f) in frames.iter().enumerate() {
+            s.push_screen(unsafe { CMTime::new(1000 * 60 + i as i64, 60) }, f.clone());
+            s.emit_until(1000.0 + i as f64 / 60.0 - lag);
+        }
+        let seen = seen.lock().unwrap();
+        let mut pictures = seen.clone();
+        pictures.sort();
+        pictures.dedup();
+        (seen.chunk_by(|a, b| a == b).map(<[usize]>::len).max().unwrap() * 2, pictures.len())
+    }
+
+    /// One frame that arrives 200 ms late makes emission wait that long for a
+    /// few seconds. The queue is shorter than that, and the picture used to
+    /// stand still meanwhile.
+    #[test]
+    fn the_picture_keeps_moving_far_behind() {
+        for lag in [0.05, 0.1, 0.125, 0.16, 0.225, 0.3] {
+            let (still, pictures) = shown_behind(lag, 240);
+            println!("{lag} s behind: {pictures} pictures in 4 s, each for at most {still} frames");
+            assert!(still <= 6, "{lag} s behind, the picture stood still for {still} frames ({pictures} pictures in 4 s)");
+        }
+    }
+
     /// A BGRA test frame.
     fn frame(w: usize, h: usize) -> objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer> {
         let pool = crate::util::make_pool(w, h, crate::util::PIX_BGRA);
@@ -1614,6 +2023,202 @@ mod tests {
         }
         // Just before the next slot, so `dur` covers exactly n slots.
         s.finish(1000.0 + dur - 0.01)
+    }
+
+    /// A recording with system audio and a mic, fed `len` seconds from
+    /// t = 1000 s; `each` runs before every frame.
+    fn long_take(path: &std::path::Path, len: i64, split: Option<f64>, limit: Option<f64>, mut mic: impl FnMut(f64) -> Option<bool>) -> super::Stats {
+        use super::*;
+        let v = VideoSpec { width: 64, height: 36, fps: 30, codec: Codec::H264, bitrate: 1_000_000, pixel_format: crate::util::PIX_BGRA };
+        let vols = [Volume { db: 0.0, muted: false }; 2];
+        let mut s = Sink::new(Some(path), &v, true, true, AudioLayout::Both, vols, None, Scene::Screen, None).unwrap();
+        if let Some(every) = split {
+            s.split_every(every, path, &v, AudioLayout::Both);
+        }
+        s.limit_secs(limit);
+        for i in 0..len * 30 {
+            let t = 1000.0 + i as f64 / 30.0;
+            s.push_screen(unsafe { CMTime::new(1000 * 30 + i, 30) }, frame(64, 36));
+            // The audio of this frame's time, in 10 ms buffers.
+            for k in (i * 100 + 29) / 30..((i + 1) * 100 + 29) / 30 {
+                let at = 1000.0 + k as f64 / 100.0;
+                let pts = unsafe { CMTime::new(1000 * 48000 + k * 480, 48000) };
+                let beep = crate::synth::beep_samples(1000 * 48000 + k * 480, 480);
+                s.push_audio(AudioKind::System, &crate::mixer::pcm_buffer(&crate::mixer::stereo_format(), beep, pts).unwrap());
+                if let Some(other) = mic(at - 1000.0) {
+                    s.push_audio(AudioKind::Mic, &crate::synth::mic_buffer(at, other).unwrap());
+                }
+            }
+            for _ in 0..500 {
+                s.emit_until(t);
+                if s.next_slot > i || s.failed.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // Slower than the encoder, so the parts open in time.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        s.finish(1000.0 + len as f64 - 0.01).unwrap()
+    }
+
+    /// (frames, duration of the video and of every audio track).
+    fn lengths(path: &std::path::Path) -> (usize, Vec<f64>) {
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=nb_frames,duration,codec_type", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split(',').collect()).collect();
+        let frames = rows.iter().find(|r| r[0] == "video").unwrap()[2].parse().unwrap();
+        (frames, rows.iter().map(|r| r[1].parse().unwrap()).collect())
+    }
+
+    #[test]
+    fn parts_hold_every_frame_and_all_the_audio() {
+        let dir = std::env::temp_dir().join(format!("rec-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("t.mov");
+        let st = long_take(&base, 10, Some(4.0), None, |_| Some(false));
+        let names: Vec<String> = st.files.iter().map(|f| super::file_name(f)).collect();
+        assert_eq!(names, ["t.mov", "t-part2.mov", "t-part3.mov"]);
+        assert_eq!((st.video_frames_out, st.video_drops, st.audio_drops), (300, 0, 0));
+        for (f, (frames, secs)) in st.files.iter().zip([(120, 4.0), (120, 4.0), (60, 2.0)]) {
+            let (n, d) = lengths(f);
+            assert_eq!(n, frames, "{f:?}");
+            assert_eq!(d.len(), 4);
+            for x in d {
+                assert!((x - secs).abs() < 0.03, "{f:?}: {x} s, expected {secs}");
+            }
+        }
+        assert_eq!(crate::separate::recording_files(&st.files[1]), st.files, "Reveal Last finds every part");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "nothing is left of a part that never started");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--split 30 -t 3600`: two parts, and no third one without a frame.
+    #[test]
+    fn a_length_that_fills_its_parts_adds_no_empty_one() {
+        let dir = std::env::temp_dir().join(format!("rec-splitlen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // It runs on a little after the last frame, as a recording does.
+        let st = long_take(&dir.join("t.mov"), 7, Some(3.0), Some(6.0), |_| Some(false));
+        let got: Vec<_> = st.files.iter().map(|f| (super::file_name(f), lengths(f).0)).collect();
+        assert_eq!(got, [("t.mov".to_string(), 90), ("t-part2.mov".to_string(), 90)]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A mic that goes away leaves silence, and another one with a different
+    /// format takes over: every track still lasts as long as the picture.
+    #[test]
+    fn a_mic_can_leave_and_another_take_over() {
+        let dir = std::env::temp_dir().join(format!("rec-mics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mov");
+        let st = long_take(&path, 9, None, None, |t| match t {
+            t if t < 2.0 => Some(false),
+            t if t < 7.0 => None,
+            _ => Some(true),
+        });
+        assert_eq!(st.audio_drops, 0);
+        // Written in steps of a second while it is away; its return pads the rest.
+        assert!((st.silence_secs - 3.0).abs() < 0.2, "{}", st.silence_secs);
+        let (n, d) = lengths(&path);
+        assert_eq!(n, 270);
+        assert!(d.iter().all(|x| (x - 9.0).abs() < 0.03), "{d:?}");
+        // The mic's own track: the first tone, silence, the second one.
+        let level = |from: f64, hz: f64| {
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-ss", &from.to_string(), "-i"]).arg(&path)
+                .args(["-t", "0.5", "-map", "0:a:2", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+                .output().unwrap().stdout;
+            let s: Vec<f64> = out.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
+            let sum = |f: fn(f64) -> f64| s.iter().enumerate().map(|(i, v)| v * f(std::f64::consts::TAU * hz * i as f64 / 48000.0)).sum::<f64>();
+            sum(f64::sin).hypot(sum(f64::cos)) * 2.0 / s.len() as f64
+        };
+        let [a, b] = crate::synth::MIC_HZ;
+        assert!((level(1.0, a) - 0.25).abs() < 0.03, "{}", level(1.0, a));
+        assert!(level(4.0, a) < 0.005 && level(4.0, b) < 0.005);
+        assert!((level(8.0, b) - 0.25).abs() < 0.03, "{}", level(8.0, b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session that began without a camera draws the overlay into its
+    /// Y'CbCr buffers with the same colors as one with BGRA buffers.
+    #[test]
+    fn a_camera_added_later_looks_the_same() {
+        use crate::compose::{Compositor, PipSpec, tests::paint};
+        let screen = paint(640, 360, |x, y| [(x * 255 / 640) as u8, (y * 255 / 360) as u8, 90, 255]);
+        let cam = paint(320, 180, |x, _| if x < 160 { [40, 90, 220, 255] } else { [200, 180, 40, 255] });
+        let decoded = |format: u32| {
+            let pool = crate::util::make_pool(640, 360, format);
+            let mut buf = std::ptr::null_mut();
+            unsafe { objc2_core_video::CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
+            let out = unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            Compositor::new(640, 360, PipSpec::default()).render(crate::compose::Scene::ScreenCam, Some(&screen), Some((&cam, crate::bars::Bars::NONE)), &out);
+            // Back to RGB by the buffer's own marks, as a player does.
+            let rgb = crate::util::make_pool(640, 360, crate::util::PIX_BGRA);
+            let mut buf = std::ptr::null_mut();
+            unsafe { objc2_core_video::CVPixelBufferPool::create_pixel_buffer(None, &rgb, std::ptr::NonNull::from(&mut buf)) };
+            let back = unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            assert!(crate::scale::FrameScaler::new(640, 360).unwrap().scale(&out, &back));
+            pixels(&back)
+        };
+        let (a, b) = (decoded(crate::util::PIX_BGRA), decoded(crate::util::PIX_420V));
+        // Away from the overlay's edges, where chroma is shared by 4 pixels.
+        let mean = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+        assert!(mean < 1.5, "colors differ by {mean} on average");
+    }
+
+    /// A card covers the picture and silences the mic, from one frame to the
+    /// next and back, and nothing else changes.
+    #[test]
+    fn a_card_covers_the_picture_and_the_mic() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("rec-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mov");
+        let v = VideoSpec { width: 640, height: 360, fps: 30, codec: Codec::H264, bitrate: 2_000_000, pixel_format: crate::util::PIX_420V };
+        let vols = [Volume { db: 0.0, muted: false }; 2];
+        let mut s = Sink::new(Some(&path), &v, false, true, AudioLayout::Both, vols, None, Scene::Screen, None).unwrap();
+        let bright = crate::compose::color_probe::gray(230, None);
+        for i in 0..90i64 {
+            match i {
+                30 => s.set_card(Some(crate::card::Card { title: "Be right back".into(), ..Default::default() })),
+                60 => s.set_card(None),
+                _ => {}
+            }
+            // A 420v frame of one gray, scaled up from the test's.
+            let pool = make_pool(640, 360, PIX_420V);
+            let mut buf = std::ptr::null_mut();
+            unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, std::ptr::NonNull::from(&mut buf)) };
+            let f: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(buf).unwrap()) };
+            assert!(crate::scale::FrameScaler::new(640, 360).unwrap().scale(&bright, &f));
+            s.push_screen(unsafe { CMTime::new(1000 * 30 + i, 30) }, f);
+            for k in (i * 100 + 29) / 30..((i + 1) * 100 + 29) / 30 {
+                s.push_audio(AudioKind::Mic, &crate::synth::mic_buffer(1000.0 + k as f64 / 100.0, true).unwrap());
+            }
+            for _ in 0..500 {
+                s.emit_until(1000.0 + i as f64 / 30.0);
+                if s.next_slot > i {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let st = s.finish(1000.0 + 3.0 - 0.01).unwrap();
+        assert_eq!((st.video_frames_out, st.video_drops), (90, 0));
+        let run = |args: &[&str]| std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(args).arg("-").output().unwrap().stdout;
+        let luma = run(&["-vf", "scale=1:1:flags=area,format=gray", "-f", "rawvideo"]);
+        assert_eq!(luma.len(), 90);
+        assert!(luma[..30].iter().chain(&luma[60..]).all(|l| *l > 200), "{luma:?}");
+        assert!(luma[30..60].iter().all(|l| *l < 70), "{luma:?}");
+        let pcm: Vec<f32> = run(&["-ac", "1", "-ar", "48000", "-f", "f32le"]).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let peak = |a: f64, b: f64| pcm[(a * 48000.0) as usize..(b * 48000.0) as usize].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak(0.2, 0.9) > 0.2 && peak(1.1, 1.9) < 0.001 && peak(2.1, 2.9) > 0.2, "{} {} {}", peak(0.2, 0.9), peak(1.1, 1.9), peak(2.1, 2.9));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

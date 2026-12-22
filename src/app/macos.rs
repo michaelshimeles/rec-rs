@@ -93,6 +93,44 @@ pub fn inset_traffic_lights(window: &Window, x: f64, bar_h: f64) {
 }
 
 
+/// Keep a window over other apps' windows, their full-screen spaces
+/// included, or put it back among them.
+pub fn set_floating(window: &Window, on: bool) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior as B};
+    let Some(w) = ns_window(window) else { return };
+    w.setLevel(if on { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+    w.setCollectionBehavior(if on { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default });
+}
+
+/// Call `f` on the main queue whenever a display is connected, disconnected
+/// or changes. The observer lives for the process.
+pub fn on_screens_change(f: impl Fn() + 'static) {
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
+    let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| f());
+    let token = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+            None,
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    std::mem::forget(token);
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    // With the self-tests' stand-in APIs, visit the page without a browser.
+    if std::env::var_os("REC_TEST_API").is_some() {
+        let url = url.to_string();
+        std::thread::spawn(move || crate::accounts::http::send("GET", &url, &[], None).map(drop));
+        return;
+    }
+    if let Some(u) = objc2_foundation::NSURL::URLWithString(&crate::util::ns(url)) {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&u);
+    }
+}
+
 /// Bring the app (an accessory app without a Dock icon) to the front.
 pub fn activate() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {

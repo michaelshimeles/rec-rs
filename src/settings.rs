@@ -43,9 +43,38 @@ pub struct StreamDest {
     pub dest: String,
     /// Go Live streams to every enabled destination at once.
     pub enabled: bool,
+    /// The server to use for a service that gives each user their own (X).
+    /// Empty = the service's usual one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub server: String,
 }
 
 impl StreamDest {
+    pub fn new(dest: &str, enabled: bool) -> StreamDest {
+        StreamDest { dest: dest.into(), enabled, server: String::new() }
+    }
+
+    /// What to call it: the service's name, else the server's host.
+    pub fn name(&self) -> String {
+        match crate::live::SERVICES.iter().find(|(id, ..)| *id == self.dest) {
+            Some((_, name, _)) => name.to_string(),
+            None => crate::live::destination_name(&self.url()),
+        }
+    }
+
+    /// The platform whose limits apply: the service's, whatever its server.
+    pub fn platform(&self) -> crate::live::Platform {
+        crate::live::platform(&if self.is_service() { crate::live::destination_url(&self.dest) } else { self.url() })
+    }
+
+    /// The ingest URL.
+    pub fn url(&self) -> String {
+        match self.server.trim() {
+            "" => crate::live::destination_url(&self.dest),
+            server => server.to_string(),
+        }
+    }
+
     pub fn is_service(&self) -> bool {
         crate::live::SERVICES.iter().any(|(id, ..)| *id == self.dest)
     }
@@ -97,6 +126,8 @@ pub struct Settings {
     /// The composed video, the screen and the camera as separate files, or
     /// both. Separate files need a camera scene.
     pub files: crate::separate::Files,
+    /// Start a new file every this many minutes of recording; 0 = one file.
+    pub split_minutes: u32,
     /// None = automatic (H.264 up to 1080p, HEVC above).
     pub codec: Option<Codec>,
     pub resolution: String,
@@ -144,6 +175,33 @@ pub struct Settings {
     /// Every service, then any custom servers. Go Live starts the enabled
     /// ones, all fed by the one live encode.
     pub stream_dests: Vec<StreamDest>,
+    /// The stream's title, for the signed-in accounts.
+    pub stream_title: String,
+    pub youtube_visibility: crate::accounts::youtube::Visibility,
+    /// Announce an X broadcast in a post, as X does by default.
+    pub x_post: bool,
+    /// The YouTube broadcast that is on, to go on with it if Rec quits
+    /// before ending it.
+    pub open_broadcast: Option<String>,
+    /// The words on the cards, and how long "Starting soon" counts down
+    /// (0 = it doesn't).
+    pub soon_title: String,
+    pub soon_minutes: u32,
+    pub back_title: String,
+    pub back_line: String,
+    /// Go live behind the "Starting soon" card.
+    pub start_with_card: bool,
+    /// The chat window: over other apps, its text size, where replies go,
+    /// and whether it was open.
+    pub chat_on_top: bool,
+    pub chat_size: f32,
+    pub chat_to: crate::chat::To,
+    pub chat_open: bool,
+    /// Go Live also starts a recording, and Stop Streaming stops it.
+    pub record_streams: bool,
+    /// One live encode for every destination, at the lowest of their
+    /// limits, instead of one for each quality.
+    pub stream_shared: bool,
     /// Live encode (replay buffer and streams).
     pub live_resolution: String,
     pub stream_bitrate_kbps: u32,
@@ -173,6 +231,7 @@ impl Default for Settings {
             output_dir: default_output_dir(),
             container: "mov".into(),
             files: crate::separate::Files::Composed,
+            split_minutes: 0,
             codec: None,
             resolution: "1080p".into(),
             fps: 60,
@@ -204,7 +263,22 @@ impl Default for Settings {
             preview_low_power: false,
             replay_enabled: false,
             replay_secs: 60,
-            stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest { dest: id.to_string(), enabled: *id == "youtube" }).collect(),
+            stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest::new(id, *id == "youtube")).collect(),
+            stream_title: String::new(),
+            youtube_visibility: Default::default(),
+            x_post: true,
+            open_broadcast: None,
+            soon_title: "Starting soon".into(),
+            soon_minutes: 5,
+            back_title: "Be right back".into(),
+            back_line: String::new(),
+            start_with_card: false,
+            chat_on_top: true,
+            chat_size: 14.0,
+            chat_to: Default::default(),
+            chat_open: false,
+            record_streams: false,
+            stream_shared: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
             stream_bitrate_auto: true,
@@ -266,7 +340,7 @@ impl Settings {
     /// name one `stream_dest` ("youtube", "twitch" or "custom" with
     /// `stream_custom_url`): that one becomes the only enabled destination.
     /// Every service is listed, in `live::SERVICES` order, before any
-    /// custom servers.
+    /// custom servers. A custom server that is X's becomes X.
     fn from_json(text: &str) -> Option<Settings> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
         let mut s: Settings = serde_json::from_value(v.clone()).ok()?;
@@ -278,17 +352,24 @@ impl Settings {
                 d.enabled = d.dest == old;
             }
             if old == "custom" && !custom.is_empty() {
-                s.stream_dests.push(StreamDest { dest: custom.to_string(), enabled: true });
+                s.stream_dests.push(StreamDest::new(custom, true));
             }
         }
         let mut dests: Vec<StreamDest> = crate::live::SERVICES
             .iter()
             .map(|(id, ..)| {
-                let saved = s.stream_dests.iter().find(|d| d.dest == *id);
-                StreamDest { dest: id.to_string(), enabled: saved.is_some_and(|d| d.enabled) }
+                s.stream_dests.iter().find(|d| d.dest == *id).cloned().unwrap_or_else(|| StreamDest::new(id, false))
             })
             .collect();
-        dests.extend(s.stream_dests.iter().filter(|d| !d.is_service()).cloned());
+        let has_x = s.stream_dests.iter().any(|d| d.dest == "x");
+        for d in s.stream_dests.iter().filter(|d| !d.is_service()) {
+            let x = dests.iter_mut().find(|x| x.dest == "x" && x.server.is_empty() && !x.enabled && !has_x);
+            match x.filter(|_| crate::live::platform(&d.dest) == crate::live::Platform::X) {
+                // Its key is stored under this URL.
+                Some(x) => (x.server, x.enabled) = (d.dest.trim().to_string(), d.enabled),
+                None => dests.push(d.clone()),
+            }
+        }
         s.stream_dests = dests;
         Some(s)
     }
@@ -368,9 +449,26 @@ impl Settings {
             preview_low_power: d.preview_low_power,
             // Only recordings write files; the preview is the same.
             files: d.files,
+            split_minutes: d.split_minutes,
+            output_dir: d.output_dir.clone(),
+            record_streams: d.record_streams,
+            soon_title: d.soon_title.clone(),
+            soon_minutes: d.soon_minutes,
+            back_title: d.back_title.clone(),
+            back_line: d.back_line.clone(),
+            start_with_card: d.start_with_card,
+            chat_on_top: d.chat_on_top,
+            chat_size: d.chat_size,
+            chat_to: d.chat_to,
+            chat_open: d.chat_open,
+            stream_title: d.stream_title.clone(),
+            youtube_visibility: d.youtube_visibility,
+            x_post: d.x_post,
+            open_broadcast: d.open_broadcast.clone(),
             replay_enabled: d.replay_enabled,
             replay_secs: d.replay_secs,
             stream_dests: d.stream_dests.clone(),
+            stream_shared: d.stream_shared,
             live_resolution: d.live_resolution.clone(),
             stream_bitrate_kbps: d.stream_bitrate_kbps,
             stream_bitrate_auto: d.stream_bitrate_auto,
@@ -384,32 +482,78 @@ impl Settings {
         }
     }
 
-    /// Ingest URLs of the enabled destinations (services expanded), without
-    /// blanks or repeats.
-    pub fn stream_urls(&self) -> Vec<String> {
-        let mut urls: Vec<String> = vec![];
+    /// The most a recording with these settings writes per second, in bytes,
+    /// for a screen of this shape (width / height).
+    pub fn bytes_per_sec(&self, aspect: f64) -> f64 {
+        use crate::writer::{Codec, auto_bitrate};
+        let height = match self.resolution.as_str() {
+            "720p" => 720.0,
+            "1440p" => 1440.0,
+            "4k" => 2160.0,
+            "native" => 2880.0,
+            _ => 1080.0f64,
+        };
+        let width = (height * 16.0 / 9.0).min(height * aspect.max(0.1));
+        let size = (width as usize, (width / aspect.max(0.1)) as usize);
+        let codec = self.codec.unwrap_or(if size.0 * size.1 > 1920 * 1080 { Codec::Hevc } else { Codec::H264 });
+        let bitrate = self.bitrate_mbps.map_or_else(|| auto_bitrate(codec, size.0, size.1, self.fps), |m| (m * 1e6) as u64);
+        let files = if self.scene.uses_cam() { self.files } else { crate::separate::Files::Composed };
+        let (w, h) = self.camera_resolution.size();
+        let sources = self.system_audio as usize + self.mic_enabled as usize;
+        crate::disk::rate(size, (w as usize, h as usize), self.fps, codec, bitrate, files, self.audio_tracks, sources)
+    }
+
+    /// The enabled destinations, without blanks or repeated servers.
+    pub fn stream_targets(&self) -> Vec<StreamDest> {
+        let mut out: Vec<StreamDest> = vec![];
         for d in self.stream_dests.iter().filter(|d| d.enabled) {
-            let url = crate::live::destination_url(&d.dest);
-            if !url.is_empty() && !urls.contains(&url) {
-                urls.push(url);
+            if !d.url().is_empty() && !out.iter().any(|o| o.url() == d.url()) {
+                out.push(d.clone());
             }
         }
-        urls
+        out
+    }
+
+    /// Their ingest URLs.
+    pub fn stream_urls(&self) -> Vec<String> {
+        self.stream_targets().iter().map(StreamDest::url).collect()
+    }
+
+    /// The encode for one destination: within its platform's limits, or
+    /// within everyone's when they share one.
+    pub fn live_config_for(&self, d: &StreamDest) -> crate::live::LiveConfig {
+        if self.stream_shared { self.shared_config() } else { self.config_within(&[d.platform()]) }
+    }
+
+    /// The one encode that suits every enabled destination.
+    fn shared_config(&self) -> crate::live::LiveConfig {
+        self.config_within(&self.stream_targets().iter().map(StreamDest::platform).collect::<Vec<_>>())
+    }
+
+    /// The replay buffer's encode: the best one the destinations get, so it
+    /// costs nothing extra while streaming.
+    pub fn live_config(&self) -> crate::live::LiveConfig {
+        let all = self.stream_targets().into_iter().map(|d| self.live_config_for(&d));
+        all.max_by_key(|c| (c.height, c.bitrate)).unwrap_or_else(|| self.config_within(&[]))
+    }
+
+    /// What the enabled destinations take to upload, in bits per second.
+    pub fn upload_rate(&self) -> u64 {
+        self.stream_targets().iter().map(|d| self.live_config_for(d)).map(|c| c.bitrate + c.audio_bitrate as u64).sum()
     }
 
     /// The live encode these settings describe (sizes above the capture
     /// are clamped to it by the encoder): the limits, codec and recommended
-    /// bitrate that suit every enabled destination, unless set by hand.
-    pub fn live_config(&self) -> crate::live::LiveConfig {
-        use crate::live::{platform, shared_preset};
+    /// bitrate that suit every one of `platforms`, unless set by hand.
+    fn config_within(&self, platforms: &[crate::live::Platform]) -> crate::live::LiveConfig {
+        use crate::live::shared_preset;
         let height = match self.live_resolution.as_str() {
             "720p" => 720,
             "1440p" => 1440,
             "4k" => 2160,
             _ => 1080,
         };
-        let platforms: Vec<_> = self.stream_urls().iter().map(|u| platform(u)).collect();
-        let (kbps, height, hevc) = shared_preset(&platforms, height, self.fps.min(60), &self.stream_codec);
+        let (kbps, height, hevc) = shared_preset(platforms, height, self.fps.min(60), &self.stream_codec);
         let bitrate = if self.stream_bitrate_auto { kbps } else { self.stream_bitrate_kbps.clamp(500, 80_000) };
         crate::live::LiveConfig {
             width: height * 16 / 9,
@@ -417,7 +561,7 @@ impl Settings {
             bitrate: bitrate as u64 * 1000,
             keyframe_secs: self.keyframe_secs.clamp(0.5, 4.0),
             cbr: self.stream_cbr,
-            audio_bitrate: self.stream_audio_kbps.clamp(64, 320) * 1000,
+            audio_bitrate: crate::live::shared_audio_kbps(platforms, self.stream_audio_kbps.clamp(64, 320)) * 1000,
             hevc,
         }
     }
@@ -452,6 +596,9 @@ impl Settings {
         }
         if let Some(o) = output {
             a.extend(["-o".into(), o.to_string_lossy().into_owned()]);
+            if self.split_minutes > 0 {
+                a.extend(["--split".into(), self.split_minutes.to_string()]);
+            }
         }
         if self.scene.uses_cam() && self.files.separate() {
             a.push("--separate".into());
@@ -629,13 +776,32 @@ mod tests {
     fn every_service_is_listed_before_custom_servers() {
         let s = Settings::from_json(r#"{"stream_dests": [{"dest": "rtmp://a/live", "enabled": true}, {"dest": "kick", "enabled": true}]}"#).unwrap();
         let dests: Vec<&str> = s.stream_dests.iter().map(|d| d.dest.as_str()).collect();
-        assert_eq!(dests, ["youtube", "twitch", "kick", "rtmp://a/live"]);
+        assert_eq!(dests, ["youtube", "twitch", "kick", "x", "rtmp://a/live"]);
         assert_eq!(enabled(&s), ["kick", "rtmp://a/live"]);
+    }
+
+    /// X was a custom server before it had a row of its own. It keeps its
+    /// server, where its key is stored.
+    #[test]
+    fn a_custom_x_server_becomes_x() {
+        let s = Settings::from_json(
+            r#"{"stream_dests": [{"dest": "youtube", "enabled": true}, {"dest": "rtmps://va.pscp.tv:443/x", "enabled": true}, {"dest": "rtmp://a/live"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(enabled(&s), ["youtube", "x"]);
+        assert_eq!(s.stream_urls()[1], "rtmps://va.pscp.tv:443/x");
+        assert_eq!(s.stream_dests.len(), 5, "the other custom server stays");
+        // Saved and loaded again, nothing moves.
+        assert_eq!(Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        // The usual server isn't written down, so it can change later.
+        assert!(!serde_json::to_string(&Settings::default()).unwrap().contains("server"));
+        assert_eq!(StreamDest::new("x", true).url(), "rtmps://a.live.x.com:443/x");
+        assert_eq!(StreamDest { server: "rtmps://1.2.3.4/x".into(), ..StreamDest::new("x", true) }.name(), "X");
     }
 
     #[test]
     fn go_live_targets_every_enabled_destination_once() {
-        let d = |dest: &str, enabled| StreamDest { dest: dest.into(), enabled };
+        let d = StreamDest::new;
         let s = Settings {
             stream_dests: vec![
                 d("youtube", true),
@@ -652,11 +818,12 @@ mod tests {
     }
 
     #[test]
-    fn live_encode_fits_every_enabled_destination() {
+    fn a_shared_live_encode_fits_every_enabled_destination() {
         let only = |ids: &[&str]| Settings {
+            stream_shared: true,
             fps: 60,
             live_resolution: "4k".into(),
-            stream_dests: ids.iter().map(|id| StreamDest { dest: id.to_string(), enabled: true }).collect(),
+            stream_dests: ids.iter().map(|id| StreamDest::new(id, true)).collect(),
             ..Default::default()
         };
         let c = only(&["youtube"]).live_config();
@@ -665,6 +832,29 @@ mod tests {
         assert_eq!((c.width, c.height, c.bitrate, c.hevc), (1920, 1080, 6_000_000, false));
         let c = only(&["youtube", "kick"]).live_config();
         assert_eq!((c.height, c.bitrate, c.hevc), (1080, 8_000_000, false));
+        assert_eq!(c.audio_bitrate, 192_000);
+        let c = only(&["youtube", "x"]).live_config();
+        assert_eq!((c.height, c.bitrate, c.hevc, c.audio_bitrate), (2160, 40_000_000, false, 128_000));
+    }
+
+    /// Twitch's limits no longer reach YouTube.
+    #[test]
+    fn each_destination_gets_its_own_quality() {
+        let d = |id: &str| StreamDest::new(id, true);
+        let s = Settings { fps: 60, live_resolution: "4k".into(), stream_dests: vec![d("youtube"), d("twitch"), d("x")], ..Default::default() };
+        let of = |id: &str| {
+            let c = s.live_config_for(&d(id));
+            (c.height, c.bitrate / 1_000_000, c.hevc, c.audio_bitrate / 1000)
+        };
+        assert_eq!(of("youtube"), (2160, 35, true, 192));
+        assert_eq!(of("twitch"), (1080, 6, false, 192));
+        assert_eq!(of("x"), (2160, 40, false, 128));
+        assert_eq!(s.live_config(), s.live_config_for(&d("x")), "the replay buffer shares the best one");
+        assert_eq!(s.upload_rate(), 81_000_000 + 512_000);
+        // At 1080p YouTube and a custom server want the same codec-wise only
+        // with H.264 picked, and then they share an encode.
+        let s = Settings { stream_codec: "h264".into(), live_resolution: "1080p".into(), ..s };
+        assert_eq!(s.live_config_for(&d("youtube")), s.live_config_for(&d("rtmp://a/live")));
     }
 
     #[test]

@@ -23,6 +23,7 @@ objc2-core-video = { version = "0.3", features = ["objc2-core-graphics", "objc2-
 objc2-foundation = "0.3"
 objc2-io-surface = "0.3"
 objc2-quartz-core = "0.3"
+objc2-user-notifications = { version = "0.3", features = ["block2"] }
 objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation", "objc2-av-foundation"] }
 
 egui = "0.36"
@@ -39,6 +40,7 @@ objc2-video-toolbox = { version = "0.3", features = ["objc2-core-media", "objc2-
 security-framework = "3"
 native-tls = "0.2"
 getrandom = "0.3"
+tungstenite = { version = "0.30", features = ["native-tls"] }
 str0m = { version = "0.24", default-features = false, features = ["apple-crypto"] }
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }

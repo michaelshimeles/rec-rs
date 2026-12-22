@@ -7,11 +7,15 @@
 //! it feeds the replay buffer and the streams, so they keep running across
 //! preview and recording sessions and while the window is closed.
 
+mod alerts;
+mod chat_ui;
 mod dock;
+mod golive;
 mod install;
 mod macos;
 mod menubar;
 mod preview;
+mod shot;
 mod theme;
 mod ui;
 mod updater;
@@ -41,10 +45,19 @@ pub enum Cmd {
     TogglePause,
     ShowWindow,
     ShowSettings,
+    ShowChat,
     RevealLast,
     OpenFolder,
     SaveReplay,
     ToggleStream,
+    /// Put up a card, or take it down.
+    Cover(Option<Cover>),
+    /// ⇧⌘B: "Be right back", or back.
+    ToggleBack,
+    /// Destinations were turned on or off while live.
+    SyncStreams,
+    /// Send the new title to everything that is live.
+    UpdateTitle,
     /// Start Sparkle, queued at launch so it doesn't hold up the first frame.
     StartUpdater,
     CheckForUpdates,
@@ -54,6 +67,17 @@ pub enum Cmd {
 /// Hotkey registration IDs.
 const HOTKEY_RECORD: u32 = 1;
 const HOTKEY_REPLAY: u32 = 2;
+const HOTKEY_BACK: u32 = 3;
+
+/// The cards that can cover the picture (see `card`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    /// "Starting soon", counting down to this host time in milliseconds
+    /// (0 = no countdown).
+    Soon(u64),
+    /// "Be right back".
+    Back,
+}
 
 static QUEUE: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
 static PROXY: OnceLock<Mutex<EventLoopProxy<()>>> = OnceLock::new();
@@ -140,8 +164,44 @@ pub struct Device {
 pub struct Stream {
     /// Output ID in the live hub.
     pub id: u64,
+    pub dest: crate::settings::StreamDest,
     pub url: String,
     pub status: Option<crate::live::OutputStatus>,
+    /// It has been live at least once.
+    pub was_live: bool,
+    /// The YouTube broadcast Rec made for it.
+    pub broadcast: Option<crate::accounts::youtube::Broadcast>,
+    /// People watching, for signed-in accounts.
+    pub viewers: Option<u64>,
+    /// With an X account: the source, and the broadcast once it is on.
+    x_source: Option<String>,
+    pub x_broadcast: Option<String>,
+    x_asked: bool,
+    /// Set when this stream ends.
+    stopped: Arc<AtomicBool>,
+}
+
+impl Stream {
+    fn new(id: u64, r: golive::Ready) -> Stream {
+        Stream {
+            id,
+            dest: r.dest,
+            url: r.url,
+            status: None,
+            was_live: false,
+            broadcast: r.broadcast,
+            viewers: None,
+            x_source: r.x_source,
+            x_broadcast: None,
+            x_asked: false,
+            stopped: Arc::default(),
+        }
+    }
+
+    /// X has the video, and its broadcast is still being started.
+    pub fn starting_on_x(&self) -> bool {
+        self.x_source.is_some() && self.x_broadcast.is_none()
+    }
 }
 
 /// Everything the UI shows and edits.
@@ -203,6 +263,30 @@ pub struct State {
     replay_saves: Vec<std::thread::JoinHandle<Result<PathBuf>>>,
     /// One per destination enabled at Go Live; empty when not streaming.
     pub streams: Vec<Stream>,
+    /// Go Live is getting the destinations ready.
+    pub going_live: bool,
+    /// The title the live platforms show.
+    pub title_sent: String,
+    /// The YouTube and Twitch sign-ins.
+    pub accounts: crate::accounts::Accounts,
+    /// The card on screen, and what was last sent to the session.
+    pub cover: Option<Cover>,
+    card_applied: Option<Option<crate::card::Card>>,
+    /// ⇧⌘B is registered (it is only held while streaming).
+    pub back_hotkey: Option<bool>,
+    /// The muted mic has been hearing someone talk for this long.
+    muted_talk: f32,
+    /// The platforms' chats, and the reply being typed.
+    pub chat: crate::chat::Chat,
+    pub chat_text: String,
+    /// The IDs of `displays`, and the one the settings' number stands for: a
+    /// number means another display once one is unplugged.
+    display_ids: Vec<u32>,
+    display_picked: Option<(usize, u32)>,
+    /// App registrations being typed in the settings.
+    pub client_inputs: [crate::accounts::Client; crate::accounts::COUNT],
+    /// The service whose app registration is being replaced.
+    pub client_edit: Option<crate::accounts::Service>,
     /// Stream keys being typed, by destination URL; moved to the Keychain
     /// on save and cleared.
     pub key_inputs: std::collections::HashMap<String, String>,
@@ -214,6 +298,14 @@ pub struct State {
     /// device fallback warning last shown, so it isn't repeated on restarts.
     mic_in_use: Option<Option<String>>,
     mic_warned: Option<String>,
+    /// The device that mic is, while it is connected.
+    mic_device: Option<String>,
+    /// The recording's camera was unplugged.
+    camera_away: bool,
+    /// Why the screen capture is down, while it is (see `capture`).
+    pub interrupted: Option<String>,
+    /// Recording time left on the output disk at the current settings.
+    pub disk_left: Option<f64>,
 }
 
 impl State {
@@ -224,6 +316,13 @@ impl State {
             return false;
         }
         *self.key_saved.entry(url.to_string()).or_insert_with(|| crate::live::keychain::get(url).is_some())
+    }
+
+    /// Whether a destination can start: its account is signed in, or its key
+    /// is saved (a WHIP server may need none).
+    pub fn can_stream_to(&mut self, d: &crate::settings::StreamDest) -> bool {
+        let account = crate::accounts::Service::of(&d.dest).is_some_and(|s| self.accounts.signed_in(s));
+        account || d.url().starts_with("http") || std::env::var_os("REC_STREAM_KEY").is_some() || self.has_stream_key(&d.url())
     }
 
     /// Store the key typed for `url` in the Keychain and forget it.
@@ -244,6 +343,59 @@ impl State {
     pub fn delete_stream_key(&mut self, url: &str) {
         let _ = crate::live::keychain::delete(url);
         self.key_saved.insert(url.to_string(), false);
+    }
+
+    /// "Starting soon", counting down from now.
+    pub fn soon(&self) -> Cover {
+        let min = self.settings.soon_minutes as f64;
+        Cover::Soon(if min > 0.0 { ((crate::util::secs(crate::util::host_now()) + min * 60.0) * 1000.0) as u64 } else { 0 })
+    }
+
+    /// The card to show, with the words from the settings.
+    pub fn card(&self) -> Option<crate::card::Card> {
+        let s = &self.settings;
+        Some(match self.cover? {
+            Cover::Soon(until) => {
+                crate::card::Card { title: s.soon_title.clone(), line: String::new(), until: (until > 0).then_some(until as f64 / 1000.0) }
+            }
+            Cover::Back => crate::card::Card { title: s.back_title.clone(), line: s.back_line.clone(), until: None },
+        })
+    }
+
+    /// Send the card to the running session if it changed.
+    fn apply_card(&mut self) {
+        let card = self.card();
+        let Some(sess) = self.recording.as_ref().or(self.preview.as_ref()) else {
+            self.card_applied = None;
+            return;
+        };
+        if self.card_applied.as_ref() != Some(&card) {
+            sess.set_card(card.clone());
+            self.card_applied = Some(card);
+        }
+    }
+
+    /// Everyone watching the streams that say, if any do.
+    pub fn viewers(&self) -> Option<u64> {
+        self.streams.iter().filter_map(|s| s.viewers).reduce(|a, b| a + b)
+    }
+
+    /// The mic is on in the settings but muted while people could hear it.
+    pub fn muted_live(&self) -> bool {
+        (self.streaming() || self.recording.is_some()) && self.settings.mic_enabled && self.settings.mic_muted && self.cover.is_none()
+    }
+
+    /// The broadcasts Rec made, for their chats.
+    fn broadcasts(&self) -> crate::chat::Broadcasts {
+        crate::chat::Broadcasts {
+            youtube: self.streams.iter().filter_map(|s| s.broadcast.as_ref()).find_map(|b| b.chat.clone()),
+            x: self.streams.iter().find_map(|s| s.x_broadcast.clone()),
+        }
+    }
+
+    /// Send a chat message.
+    pub fn say(&self, to: crate::chat::To, text: String) {
+        self.chat.say(&self.accounts, to, self.broadcasts(), text);
     }
 
     pub fn streaming(&self) -> bool {
@@ -337,20 +489,80 @@ impl State {
         }
     }
 
-    /// Whether the running session can switch to `scene` live.
+    /// Whether the recording can switch to `scene` at once. A camera scene in
+    /// a recording that began without a camera starts it first (`add_camera`).
     pub fn can_switch_live(&self, scene: Scene) -> bool {
-        let cam_running = self.recording.as_ref().is_some_and(|s| s.camera_name().is_some());
-        !scene.uses_cam() || cam_running
+        !scene.uses_cam() || self.recording.as_ref().is_some_and(|s| s.has_camera())
     }
+}
+
+/// The setting keeps pointing at the display that was picked when the numbers
+/// change: at its new number, or at 0 while it isn't connected. The running
+/// capture goes on, since it is the same display.
+fn renumber_display(st: &mut State) {
+    let old = st.settings.display;
+    let Some(now) = new_number(&st.display_ids, old, st.display_picked) else { return };
+    st.settings.display = now;
+    st.display_picked = st.display_picked.map(|(_, id)| (now, id));
+    if let Some(p) = st.preview_settings.as_mut().filter(|p| p.display == old) {
+        p.display = now;
+    }
+}
+
+/// The number of the picked display in a new list, or 0 if it isn't there.
+/// None: nothing to go by (no list, or another number was picked since).
+fn new_number(ids: &[u32], old: usize, picked: Option<(usize, u32)>) -> Option<usize> {
+    let (_, id) = picked.filter(|(n, _)| *n == old && !ids.is_empty())?;
+    Some(ids.iter().position(|d| *d == id).map_or(0, |i| i + 1))
+}
+
+/// The number (from 1) of the display to capture now: `wanted` as the person
+/// picked it from `listed`, found again among the ones `connected` now (both
+/// are IDs). `picked` is what an earlier capture settled on. None: it isn't
+/// connected.
+fn find_display(connected: &[u32], listed: &[u32], wanted: usize, picked: Option<(usize, u32)>) -> Option<(usize, u32)> {
+    let id = match picked {
+        Some((n, id)) if n == wanted => id,
+        _ => *listed.get(wanted.checked_sub(1)?)?,
+    };
+    connected.iter().position(|c| *c == id).map(|i| (i + 1, id))
+}
+
+/// Follow someone talking into a muted mic: the seconds so far (negative
+/// once told) with `dt` more at `db`, and whether to tell them now. Speech is
+/// about -30 dB; a cough or a door doesn't last long enough.
+fn muted_talk(so_far: f32, db: f32, dt: f32) -> (f32, bool) {
+    if so_far < 0.0 {
+        return (so_far, false);
+    }
+    let t = if db > -38.0 { so_far + dt } else { (so_far - dt * 0.5).max(0.0) };
+    if t > 2.5 { (-1.0, true) } else { (t, false) }
+}
+
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// A finalized recording: (file, outcome).
 type Finished = (PathBuf, Result<Stats, String>);
 
+/// Rec's windows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Main,
+    Settings,
+    Chat,
+}
+
 struct App {
     gpu: Option<Gpu>,
     main: Option<Win>,
     settings_win: Option<Win>,
+    chat_win: Option<Win>,
+    /// The chat window's place, applied when it changes.
+    chat_floats: bool,
     main_visible: bool,
     st: State,
     menubar: Option<menubar::MenuBar>,
@@ -365,17 +577,49 @@ struct App {
     menu_shown: bool,
     selftest: Option<SelfTest>,
     finished: Arc<Mutex<Option<Finished>>>,
+    /// The recording being saved has let go of the screen and the camera.
+    released: Arc<AtomicBool>,
+    /// A capture that couldn't start is tried again from here on, after a
+    /// wait that grows.
+    retry_at: Instant,
+    retry_wait: Duration,
+    /// The error on screen is a capture that couldn't start.
+    start_failed: bool,
+    /// Screen sharing was stopped from macOS's menu: nothing captures again
+    /// until the person dismisses the message or starts something.
+    halted: bool,
+    /// Go Live started the running recording.
+    recording_the_stream: bool,
+    /// Keeps the display awake while recording or streaming.
+    awake: Option<crate::awake::DisplayAwake>,
+    outages: alerts::Outages,
+    disk_at: Option<Instant>,
+    shot: Option<shot::Shot>,
+    /// A camera starting for the recording that is running.
+    late_camera: Option<std::sync::mpsc::Receiver<Result<record::LateCamera>>>,
+    viewers_at: Option<Instant>,
+    preparing: Option<golive::Preparing>,
+    /// YouTube broadcasts that are being ended: never go on in one of them.
+    ending: Vec<String>,
+    /// Go Live put up the card that is on.
+    card_by_golive: bool,
+    /// The card that "Be right back" took the place of.
+    under_back: Option<Cover>,
+    /// Look for viewers more often until then.
+    viewers_soon: Instant,
 }
 
+/// Longest wait between attempts to start a capture that failed.
+const RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// A stream or the screen capture may be down this long before Rec says so.
+const OUTAGE_GRACE: Duration = Duration::from_secs(5);
+
 fn load_devices(st: &mut State) {
-    st.displays = crate::screen::displays()
-        .map(|ds| {
-            ds.iter()
-                .enumerate()
-                .map(|(i, d)| format!("Display {} — {}×{}", i + 1, d.pixels.0, d.pixels.1))
-                .collect()
-        })
-        .unwrap_or_default();
+    let displays = crate::screen::displays().unwrap_or_default();
+    st.displays = displays.iter().enumerate().map(|(i, d)| format!("Display {} — {}×{}", i + 1, d.pixels.0, d.pixels.1)).collect();
+    st.display_ids = displays.iter().map(|d| d.id).collect();
+    renumber_display(st);
     let windows = crate::screen::windows().unwrap_or_default();
     let label = |w: &crate::screen::WindowInfo| format!("{} — {}", w.app, w.title);
     st.windows = windows.iter().filter(|w| !w.title.is_empty()).map(|w| (w.id, label(w))).collect();
@@ -451,22 +695,43 @@ impl App {
             replay_hotkey: None,
             replay_saves: vec![],
             streams: vec![],
+            going_live: false,
+            title_sent: String::new(),
+            accounts: crate::accounts::Accounts::new(wake),
+            cover: None,
+            card_applied: None,
+            back_hotkey: None,
+            muted_talk: 0.0,
+            chat: crate::chat::Chat::new(wake),
+            chat_text: String::new(),
+            display_ids: vec![],
+            display_picked: None,
+            client_inputs: Default::default(),
+            client_edit: None,
             key_inputs: Default::default(),
             key_saved: Default::default(),
             notice: None,
             mic_in_use: None,
             mic_warned: None,
+            mic_device: None,
+            camera_away: false,
+            interrupted: None,
+            disk_left: None,
         };
         st.live.set_config(st.settings.live_config());
         load_devices(&mut st);
-        crate::camera::on_device_change(|| {
+        let changed = || {
             DEVICES_CHANGED.store(true, Ordering::SeqCst);
             wake();
-        });
+        };
+        crate::camera::on_device_change(changed);
+        macos::on_screens_change(changed);
         App {
             gpu: None,
             main: None,
             settings_win: None,
+            chat_win: None,
+            chat_floats: false,
             main_visible: true,
             st,
             menubar: None,
@@ -480,6 +745,23 @@ impl App {
             menu_shown: false,
             selftest: std::env::var_os("REC_GUI_SELFTEST").map(|_| SelfTest::default()),
             finished: Arc::new(Mutex::new(None)),
+            released: Arc::new(AtomicBool::new(true)),
+            retry_at: Instant::now(),
+            retry_wait: Duration::ZERO,
+            start_failed: false,
+            halted: false,
+            recording_the_stream: false,
+            awake: None,
+            outages: Default::default(),
+            disk_at: None,
+            shot: shot::Shot::from_env(),
+            late_camera: None,
+            viewers_at: None,
+            preparing: None,
+            ending: vec![],
+            card_by_golive: false,
+            under_back: None,
+            viewers_soon: Instant::now(),
         }
     }
 
@@ -623,15 +905,63 @@ impl App {
         }
     }
 
+    fn show_chat(&mut self, el: &ActiveEventLoop) {
+        if self.chat_win.is_none() {
+            let w = self.open_window(el, "Rec Chat", (380.0, 640.0), (280.0, 260.0));
+            theme::add_world_font(&w.ctx);
+            self.chat_win = Some(w);
+            self.chat_floats = false;
+            self.st.settings.chat_open = true;
+            let _ = self.st.settings.save();
+        }
+        if let Some(w) = &self.chat_win {
+            if !background() {
+                w.window.focus_window();
+            }
+            w.window.request_redraw();
+        }
+    }
+
+    /// Run the chats while their window is open, and keep it in its place.
+    fn sync_chat(&mut self) {
+        let live = self.st.broadcasts();
+        self.st.chat.sync(&self.st.accounts, self.chat_win.is_some(), &live);
+        if let Some(w) = &self.chat_win
+            && self.chat_floats != self.st.settings.chat_on_top
+        {
+            self.chat_floats = self.st.settings.chat_on_top;
+            macos::set_floating(&w.window, self.chat_floats);
+        }
+    }
+
+    /// The window with this ID.
+    fn win(&mut self, id: WindowId) -> Option<(Which, &mut Win)> {
+        [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Chat, &mut self.chat_win)]
+            .into_iter()
+            .find_map(|(which, w)| w.as_mut().filter(|w| w.window.id() == id).map(|w| (which, w)))
+    }
+
     fn options(&mut self, output: Option<&std::path::Path>) -> Result<(record::Options, Option<crate::screen::Target>)> {
         // A display that was unplugged falls back to the main one.
         let mut settings = self.st.settings.clone();
         let mut warning = None;
-        let count = crate::screen::displays().map(|d| d.len()).unwrap_or(0);
-        if count > 0 && settings.window.is_none() && settings.display > count {
-            warning = Some(format!("Display {} not connected; using display 1", settings.display));
-            settings.display = 1;
-            eprintln!("rec: warning: {}", warning.as_deref().unwrap_or_default());
+        let connected: Vec<u32> = crate::screen::displays().unwrap_or_default().iter().map(|d| d.id).collect();
+        if !connected.is_empty() && settings.window.is_none() {
+            let listed = if self.st.display_ids.is_empty() { &connected } else { &self.st.display_ids };
+            match find_display(&connected, listed, settings.display, self.st.display_picked) {
+                Some((now, id)) => {
+                    self.st.display_picked = Some((settings.display, id));
+                    settings.display = now;
+                }
+                // Not while people are watching: another display isn't what
+                // was picked to be seen.
+                None if self.st.streaming() => anyhow::bail!("the display you picked isn't connected. Connect it, or pick another one"),
+                None => {
+                    warning = Some("The display you picked isn't connected; using display 1".to_string());
+                    settings.display = 1;
+                    eprintln!("rec: warning: {}", warning.as_deref().unwrap_or_default());
+                }
+            }
         }
         let mut args = settings.record_args(output);
         // The camera's saved adjustments, from its first frame (they follow
@@ -656,6 +986,8 @@ impl App {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (mut o, t) = crate::prepare(crate::parse_record_args(&refs)?)?;
         o.live = Some(self.st.live.clone());
+        // Covered from the first frame, not after a glimpse of the screen.
+        o.card = self.st.card();
         // With the mutes, which the CLI doesn't take.
         o.volumes = settings.volumes();
         // Fallbacks never block: say so once.
@@ -668,6 +1000,8 @@ impl App {
             self.st.mic_warned = warning;
         }
         self.st.mic_in_use = o.mic.clone();
+        self.st.mic_device = o.mic.clone().and_then(|m| m.or_else(crate::camera::default_mic));
+        self.st.camera_away = false;
         Ok((o, t))
     }
 
@@ -677,14 +1011,215 @@ impl App {
         load_devices(&mut self.st);
         // A camera plugged in again is a new USB device: reopen its controls.
         self.st.uvc.detach();
+        self.follow_devices();
+    }
+
+    /// Keep the running session's mic and camera going when one is unplugged
+    /// or comes back: another mic takes over, and the camera reopens. It
+    /// says so in a notification if someone is recording or streaming.
+    fn follow_devices(&mut self) {
+        let busy = self.st.recording.is_some() || self.st.streaming();
+        let tell = |title: &str, text: &str| {
+            if busy {
+                alerts::send(title, text);
+            }
+        };
+        let Some(sess) = self.st.recording.as_mut().or(self.st.preview.as_mut()) else { return };
         let s = &self.st.settings;
-        let Some(sel) = s.mic.as_deref().filter(|_| s.mic_enabled) else { return };
-        if self.st.recording.is_some() || self.st.preview.is_none() {
+        if let Some(chosen) = self.st.mic_in_use.clone() {
+            let there = |id: &str| self.st.mics.iter().any(|m| m.id == id);
+            let lost = self.st.mic_device.as_deref().is_none_or(|id| !there(id));
+            // The mic picked in the settings, back again or on another port.
+            let picked = s.mic.as_deref().or(chosen.as_deref()).and_then(|sel| crate::camera::pick_mic(sel, s.mic_name.as_deref()).id);
+            let want = picked.or_else(|| if lost { crate::camera::default_mic() } else { self.st.mic_device.clone() });
+            if want.is_some() && want != self.st.mic_device {
+                let name = self.st.mics.iter().find(|m| Some(&m.id) == want.as_ref()).map_or("another microphone".into(), |m| m.name.clone());
+                match sess.set_mic(want.as_deref()) {
+                    Ok(()) => {
+                        self.st.mic_device = want;
+                        self.st.notice = Some((format!("Using {name} now"), Instant::now()));
+                        if lost {
+                            tell("Your microphone was disconnected", &format!("Rec is using {name} instead."));
+                        }
+                    }
+                    Err(e) => eprintln!("rec: {e:#}"),
+                }
+            } else if want.is_none() && lost && self.st.mic_device.take().is_some() {
+                tell("Your microphone was disconnected", "There is no other one, so the mic is silent until you connect it.");
+            }
+        }
+        if let Some((id, name)) = sess.camera().map(|(i, n)| (i.to_string(), n.to_string())) {
+            let there = self.st.cameras.iter().any(|c| c.id == id);
+            if !there && !self.st.camera_away {
+                self.st.camera_away = true;
+                tell(&format!("{name} was disconnected"), "The camera picture is frozen until you connect it again.");
+            } else if there && self.st.camera_away {
+                match sess.reopen_camera() {
+                    Ok(()) => {
+                        self.st.camera_away = false;
+                        self.st.notice = Some((format!("{name} is back"), Instant::now()));
+                    }
+                    Err(e) => eprintln!("rec: reopening {name}: {e:#}"),
+                }
+            }
+        }
+    }
+
+    /// The disk's room, the display's sleep, and alerts about streams and
+    /// captures that went down or came back.
+    fn watch(&mut self) {
+        let now = Instant::now();
+        let busy = self.st.recording.is_some() || self.st.streaming();
+        if busy != self.awake.is_some() {
+            self.awake = busy.then(|| crate::awake::DisplayAwake::new("recording or streaming"));
+        }
+        let sess = self.st.recording.as_ref().or(self.st.preview.as_ref());
+        self.st.interrupted = sess.and_then(|s| s.interruption()).map(|(why, _)| why);
+        if let Some(left) = self.st.recording.as_ref().and_then(|s| s.take_low_disk()) {
+            alerts::send("Your disk is filling up", &format!("There is room for about {} more of recording.", crate::disk::duration(left)));
+        }
+        if let Some(s) = &self.st.recording {
+            self.st.disk_left = s.disk_left();
+        } else if self.disk_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
+            self.disk_at = Some(now);
+            let s = &self.st.settings;
+            let free = crate::disk::free(&s.output_dir);
+            self.st.disk_left = free.map(|f| crate::disk::secs_left(f, s.bytes_per_sec(self.st.preview_aspect as f64)));
+        }
+        if busy {
+            let what = "screen";
+            match self.outages.update(what, self.st.interrupted.is_none(), OUTAGE_GRACE, now) {
+                Some(alerts::News::Down) => {
+                    alerts::send("macOS stopped the screen capture", "Rec keeps trying to start it again. Viewers see the last picture.");
+                }
+                Some(alerts::News::Back) => alerts::send("The screen capture is back", "The recording and the stream carried on."),
+                None => {}
+            }
+        }
+        for s in &self.st.streams {
+            let Some(st) = &s.status else { continue };
+            let name = s.dest.name();
+            match self.outages.update(&s.url, st.live, OUTAGE_GRACE, now) {
+                Some(alerts::News::Down) => {
+                    let why = st.error.clone().unwrap_or_else(|| st.state.clone());
+                    alerts::send(&format!("{name} isn't getting your stream"), &format!("Rec keeps trying to connect. {why}"));
+                }
+                Some(alerts::News::Back) => alerts::send(&format!("{name} is getting your stream again"), "It reconnected."),
+                None => {}
+            }
+        }
+        let streams = &self.st.streams;
+        self.outages.retain(|k| (k == "screen" && busy) || streams.iter().any(|s| s.url == k));
+    }
+
+    /// Start the camera for a recording that began without one, once the
+    /// person picks a camera scene.
+    fn sync_late_camera(&mut self) {
+        let scene = self.st.settings.scene;
+        let Some(sess) = self.st.recording.as_mut() else {
+            self.late_camera = None;
+            return;
+        };
+        match self.late_camera.as_ref().map(|rx| rx.try_recv()) {
+            None if scene.uses_cam() && !sess.has_camera() => {
+                let s = &self.st.settings;
+                let test = std::env::var_os("REC_TEST_CAMERA").is_some();
+                let start = sess.camera_starter(s.camera.clone(), s.camera_resolution, test);
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(objc2::rc::autoreleasepool(|_| start()));
+                    wake();
+                });
+                self.late_camera = Some(rx);
+                self.st.notice = Some(("Starting the camera…".into(), Instant::now()));
+            }
+            Some(Ok(Ok(cam))) => {
+                self.late_camera = None;
+                sess.attach_camera(cam, scene, self.st.settings.pip_spec(), &Default::default());
+                // The overlay and the camera's saved look follow next.
+                self.st.pip_applied = None;
+                self.st.adjust_applied = None;
+            }
+            Some(Ok(Err(e))) => {
+                self.late_camera = None;
+                self.st.settings.scene = Scene::Screen;
+                self.st.error = Some(format!("Could not start the camera: {e:#}"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask the signed-in platforms how many people watch, twice a minute.
+    fn sync_viewers(&mut self) {
+        use crate::accounts::{Service, twitch, x, youtube};
+        if !self.st.streaming() {
+            self.viewers_at = None;
             return;
         }
-        let want = Some(crate::camera::pick_mic(sel, s.mic_name.as_deref()).id);
-        if self.st.mic_in_use != want {
-            self.st.preview_settings = None;
+        // X's broadcast starts once it has our video.
+        for s in self.st.streams.iter_mut().filter(|s| s.was_live && !s.x_asked) {
+            s.x_asked = true;
+            if let Some(source) = s.x_source.clone() {
+                golive::start_x(&self.st.accounts, s.id, source, self.st.title_sent.clone(), self.st.settings.x_post, s.stopped.clone());
+            }
+        }
+        // The first look comes too early for some: look more often at first.
+        let every = if Instant::now() < self.viewers_soon { 10 } else { 30 };
+        if self.viewers_at.is_some_and(|t| t.elapsed() < Duration::from_secs(every)) {
+            return;
+        }
+        self.viewers_at = Some(Instant::now());
+        for s in self.st.streams.iter().filter(|s| s.was_live) {
+            let Some(service) = Service::of(&s.dest.dest).filter(|x| self.st.accounts.signed_in(*x)) else { continue };
+            let broadcast = s.broadcast.as_ref().map(|b| b.id.clone()).or_else(|| s.x_broadcast.clone());
+            let (a, id) = (self.st.accounts.clone(), s.id);
+            std::thread::spawn(move || {
+                let n = match (service, broadcast) {
+                    (Service::Twitch, _) => twitch::viewers(&a),
+                    (Service::YouTube, Some(b)) => youtube::viewers(&a, &b),
+                    (Service::X, Some(b)) => x::viewers(&a, &b),
+                    _ => return,
+                };
+                if let Ok(n) = n {
+                    golive::post(golive::Note::Viewers(id, n));
+                }
+            });
+        }
+    }
+
+    /// Say it once when someone talks into a muted mic while live.
+    fn warn_muted(&mut self, dt: f32) {
+        if !self.st.muted_live() {
+            self.st.muted_talk = 0.0;
+            return;
+        }
+        // The meter shows a muted mic's level.
+        let (talk, tell) = muted_talk(self.st.muted_talk, self.st.meters[1].db, dt);
+        self.st.muted_talk = talk;
+        if tell {
+            alerts::send("You're muted", "Rec hears you talking, but your mic is muted in the recording and the stream.");
+        }
+    }
+
+    fn cover(&mut self, c: Option<Cover>) {
+        self.card_by_golive = false;
+        self.under_back = None;
+        self.st.cover = c;
+        self.st.apply_card();
+    }
+
+    /// Hold ⇧⌘B while streaming.
+    fn sync_back_hotkey(&mut self) {
+        match (self.st.streaming(), self.st.back_hotkey.is_some()) {
+            (true, false) => {
+                let r = crate::hotkey::register(HOTKEY_BACK, crate::hotkey::KEY_B, crate::hotkey::CMD | crate::hotkey::SHIFT, || push(Cmd::ToggleBack));
+                self.st.back_hotkey = Some(r.is_ok());
+            }
+            (false, true) => {
+                crate::hotkey::unregister(HOTKEY_BACK);
+                self.st.back_hotkey = None;
+            }
+            _ => {}
         }
     }
 
@@ -697,7 +1232,9 @@ impl App {
     /// replay buffer is on (it is "Save As" in most apps otherwise).
     fn sync_live(&mut self) {
         let cfg = self.st.settings.live_config();
-        if self.st.live.config() != cfg {
+        // Not under a running stream: turning a destination on or off must
+        // not restart the others' encode.
+        if self.st.live.config() != cfg && !self.st.streaming() {
             self.st.live.set_config(cfg);
         }
         let want = self.st.settings.replay_enabled.then(|| self.st.settings.replay_secs.clamp(15, 300) as f64);
@@ -726,6 +1263,7 @@ impl App {
             let statuses = self.st.live.statuses();
             for s in &mut self.st.streams {
                 s.status = statuses.iter().find(|(i, _)| *i == s.id).map(|(_, st)| st.clone());
+                s.was_live |= s.status.as_ref().is_some_and(|st| st.live);
             }
         }
     }
@@ -750,25 +1288,193 @@ impl App {
     /// Network failures later show in each one's status instead.
     fn toggle_stream(&mut self) {
         if self.st.streaming() {
+            self.cancel_preparing();
             for s in std::mem::take(&mut self.st.streams) {
-                self.st.live.remove_output(s.id);
+                self.end_stream(s);
+            }
+            if std::mem::take(&mut self.recording_the_stream) && self.st.recording.is_some() {
+                self.stop_recording();
+            }
+            // Nobody is watching the card any more.
+            if self.st.recording.is_none() {
+                self.cover(None);
             }
             return;
         }
-        let urls = self.st.settings.stream_urls();
-        if urls.is_empty() {
+        if self.cancel_preparing() {
+            self.drop_golive_card();
+            return;
+        }
+        let dests = self.st.settings.stream_targets();
+        if dests.is_empty() {
             self.st.error = Some("Could not go live: turn on a destination in Stream first".into());
             return;
         }
-        let start = |url: &str| crate::live::resolve_destination(url).and_then(|(u, key)| crate::live::start_output(&u, &key));
-        match self.st.live.add_outputs(&urls, start) {
-            Ok(added) => {
-                self.st.streams = added.into_iter().map(|(id, url)| Stream { id, url, status: None }).collect();
-                self.st.error = None;
+        self.st.title_sent = self.st.settings.stream_title.trim().into();
+        if self.st.settings.start_with_card && self.st.cover.is_none() {
+            self.cover(Some(self.st.soon()));
+            self.card_by_golive = true;
+        }
+        self.prepare(dests);
+    }
+
+    /// Give up on destinations that are being made ready. Returns whether
+    /// there were any.
+    fn cancel_preparing(&mut self) -> bool {
+        self.st.going_live = false;
+        self.preparing.take().inspect(|p| p.cancel()).is_some()
+    }
+
+    /// Go Live came to nothing: take its card down again, or it would cover
+    /// whatever is recorded next.
+    fn drop_golive_card(&mut self) {
+        if self.card_by_golive && !self.st.streaming() {
+            self.cover(None);
+        }
+    }
+
+    /// Get `dests` ready in the background; `finish_going_live` starts them.
+    fn prepare(&mut self, dests: Vec<crate::settings::StreamDest>) {
+        let s = &self.st.settings;
+        let req = golive::Request {
+            dests,
+            title: self.st.title_sent.clone(),
+            visibility: s.youtube_visibility,
+            open_broadcast: s.open_broadcast.clone().filter(|b| !self.ending.contains(b)),
+        };
+        self.preparing = Some(golive::Preparing::start(req, self.st.accounts.clone()));
+        self.st.going_live = true;
+    }
+
+    /// Destinations were turned on or off while live: stop the ones that are
+    /// off and start the ones that are on. The others go on untouched.
+    fn sync_streams(&mut self) {
+        let want = self.st.settings.stream_targets();
+        if want.is_empty() {
+            return self.toggle_stream();
+        }
+        let (keep, stop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.st.streams).into_iter().partition(|s| want.contains(&s.dest));
+        self.st.streams = keep;
+        for s in stop {
+            self.end_stream(s);
+        }
+        // One without a key waits for it (its row asks).
+        let new: Vec<_> = want.into_iter().filter(|d| !self.st.streams.iter().any(|s| s.dest == *d) && self.st.can_stream_to(d)).collect();
+        self.cancel_preparing();
+        if !new.is_empty() {
+            self.prepare(new);
+        }
+    }
+
+    /// Stop one stream, and end its YouTube broadcast.
+    fn end_stream(&mut self, s: Stream) {
+        s.stopped.store(true, Ordering::SeqCst);
+        self.st.live.remove_output(s.id);
+        if let Some(b) = s.broadcast {
+            self.ending.push(b.id.clone());
+            // One from before a crash has a video, whatever this try did.
+            golive::end_broadcast(&self.st.accounts, b.id, s.was_live || b.resumed);
+        }
+        if let Some(b) = s.x_broadcast {
+            golive::end_x(&self.st.accounts, b);
+        }
+    }
+
+    /// Start streaming once the destinations are ready.
+    fn finish_going_live(&mut self) {
+        let Some(r) = self.preparing.as_ref().and_then(|p| p.poll()) else { return };
+        self.preparing = None;
+        self.st.going_live = false;
+        let first = !self.st.streaming();
+        let s = &self.st.settings;
+        let start = |r: &golive::Ready| Ok((crate::live::start_output(&r.url, &r.key)?, s.live_config_for(&r.dest)));
+        let started = r.and_then(|ready| match self.st.live.add_outputs(&ready, |r| r.dest.name(), start) {
+            Ok(ids) => Ok((ids, ready)),
+            Err(e) => {
+                let a = self.st.accounts.clone();
+                std::thread::spawn(move || golive::discard(&a, ready));
+                Err(e)
+            }
+        });
+        match started {
+            Ok((ids, ready)) => {
+                self.st.streams.extend(std::iter::zip(ids, ready).map(|(id, r)| Stream::new(id, r)));
+                self.viewers_soon = Instant::now() + Duration::from_secs(90);
+                if let Some(b) = self.st.streams.iter().find_map(|s| s.broadcast.as_ref()) {
+                    self.st.settings.open_broadcast = Some(b.id.clone());
+                    let _ = self.st.settings.save();
+                }
+                self.clear_error();
+                if !first {
+                    return;
+                }
+                alerts::authorize();
+                if self.st.settings.record_streams && self.st.recording.is_none() && !self.st.finishing {
+                    self.start_recording();
+                    self.recording_the_stream = self.st.recording.is_some();
+                }
                 self.sync_preview();
             }
-            Err(e) => self.st.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.st.error = Some(format!("{e:#}"));
+                self.drop_golive_card();
+                // A switch turned on while live goes back off.
+                if !first {
+                    let live: Vec<_> = self.st.streams.iter().map(|s| s.dest.clone()).collect();
+                    self.st.settings.stream_dests.iter_mut().for_each(|d| d.enabled &= live.contains(d));
+                }
+            }
         }
+    }
+
+    /// What background work has to say.
+    fn take_notes(&mut self) {
+        for n in golive::notes() {
+            match n {
+                golive::Note::Error(e) => self.st.error = Some(e),
+                golive::Note::Trouble(title, text) => {
+                    alerts::send(&title, &text);
+                    self.st.error = Some(text);
+                }
+                golive::Note::Notice(t) => self.st.notice = Some((t, Instant::now())),
+                golive::Note::Viewers(id, n) => {
+                    if let Some(s) = self.st.streams.iter_mut().find(|s| s.id == id) {
+                        s.viewers = n;
+                    }
+                }
+                golive::Note::XLive(id, b) => match self.st.streams.iter_mut().find(|s| s.id == id) {
+                    Some(s) => s.x_broadcast = Some(b),
+                    // Stopped just now.
+                    None => golive::end_x(&self.st.accounts, b),
+                },
+                golive::Note::BroadcastOver(id) => {
+                    self.ending.retain(|e| *e != id);
+                    if self.st.settings.open_broadcast.as_deref() == Some(id.as_str()) {
+                        self.st.settings.open_broadcast = None;
+                        let _ = self.st.settings.save();
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_title(&mut self) {
+        let title = self.st.settings.stream_title.trim().to_string();
+        let on = |s: crate::accounts::Service| self.st.streams.iter().find(|x| x.dest.dest == s.id()).filter(|_| self.st.accounts.signed_in(s));
+        let twitch = on(crate::accounts::Service::Twitch).is_some();
+        let youtube = on(crate::accounts::Service::YouTube).and_then(|s| s.broadcast.as_ref()).map(|b| b.id.clone());
+        let x = self.st.streams.iter().find_map(|s| s.x_broadcast.clone());
+        golive::set_title(&self.st.accounts, title.clone(), twitch, youtube, x);
+        self.st.title_sent = title;
+    }
+
+    /// The person acted on the error, or started something new.
+    fn clear_error(&mut self) {
+        self.st.error = None;
+        self.halted = false;
+        self.start_failed = false;
+        self.retry_at = Instant::now();
+        self.retry_wait = Duration::ZERO;
     }
 
     /// Run a preview session while the window is visible and nothing is
@@ -776,7 +1482,9 @@ impl App {
     fn sync_preview(&mut self) {
         // The replay buffer and streams keep a session running while the
         // window is closed.
-        let want = (self.main_visible || self.live_wanted()) && self.st.recording.is_none() && !self.st.finishing;
+        // A long recording takes a while to save: only wait for its capture.
+        let saving = self.st.finishing && !self.released.load(Ordering::SeqCst);
+        let want = (self.main_visible || self.live_wanted()) && self.st.recording.is_none() && !saving;
         // Overlay changes are applied live (`apply_pip`), not by restarting.
         let stale = self.st.preview_settings.as_ref().map(Settings::capture_key) != Some(self.st.settings.capture_key());
         if self.st.preview.is_some() && (!want || stale) {
@@ -788,7 +1496,13 @@ impl App {
             }
             self.st.preview_settings = None;
         }
-        if want && self.st.preview.is_none() && self.st.error.is_none() {
+        if self.st.error.is_none() {
+            self.halted = false;
+        }
+        // An error holds the preview back until it is dismissed. It never
+        // holds back a stream or the replay buffer, which would freeze.
+        let held = self.st.error.is_some() && (self.halted || !self.live_wanted());
+        if want && self.st.preview.is_none() && !held && Instant::now() >= self.retry_at {
             let cb = preview::callback(Arc::new(wake));
             let cam = self.st.spare_cam.take();
             match self.options(None).and_then(|(o, t)| Session::start_with_camera(&o, t, false, Some(cb), cam)) {
@@ -799,11 +1513,18 @@ impl App {
                     self.st.hide_applied = Some(self.st.settings.hide());
                     self.st.preview = Some(s);
                     self.st.permissions_missing = false;
+                    self.retry_wait = Duration::ZERO;
+                    if std::mem::take(&mut self.start_failed) {
+                        self.st.error = None;
+                    }
                 }
                 Err(e) => {
                     let (msg, missing) = preview_error(&e);
                     self.st.permissions_missing = missing;
                     self.st.error = Some(msg);
+                    self.start_failed = true;
+                    self.retry_wait = (self.retry_wait * 2).clamp(Duration::from_secs(1), RETRY_MAX);
+                    self.retry_at = Instant::now() + self.retry_wait;
                 }
             }
             self.st.preview_settings = Some(self.st.settings.clone());
@@ -829,6 +1550,12 @@ impl App {
     }
 
     fn start_recording(&mut self) {
+        // The stream holds its last picture while the capture is down. A new
+        // session would take even that away.
+        if self.st.streaming() && self.st.interrupted.is_some() {
+            self.st.error = Some("Could not start recording: the screen capture is down. Try again once it is back".into());
+            return;
+        }
         // One capture session at a time: the recording feeds the preview,
         // and takes over its camera (already exposed for the room).
         let mut cam = self.st.spare_cam.take();
@@ -837,7 +1564,9 @@ impl App {
             let _ = s.finish();
         }
         self.st.preview_settings = None;
-        self.st.error = None;
+        self.clear_error();
+        self.recording_the_stream = false;
+        alerts::authorize();
         let file = self.st.settings.new_output_file();
         let cb = preview::callback(Arc::new(wake));
         let r = std::fs::create_dir_all(&self.st.settings.output_dir)
@@ -869,14 +1598,32 @@ impl App {
         self.st.spare_cam = sess.take_camera();
         let file = sess.output.clone().unwrap_or_default();
         self.st.finishing = true;
-        let done = self.finished.clone();
+        self.recording_the_stream = false;
+        self.released.store(false, Ordering::SeqCst);
+        let (done, released) = (self.finished.clone(), self.released.clone());
         // Finalizing can take a moment; keep the UI responsive.
         std::thread::spawn(move || {
-            let r = objc2::rc::autoreleasepool(|_| sess.finish()).map_err(|e| format!("{e:#}"));
+            let let_go = || {
+                released.store(true, Ordering::SeqCst);
+                wake();
+            };
+            let r = objc2::rc::autoreleasepool(|_| sess.finish_with(let_go)).map_err(|e| format!("{e:#}"));
+            released.store(true, Ordering::SeqCst);
             *done.lock().unwrap() = Some((file, r));
             let _ = std::fs::remove_file(record::pidfile_path());
             wake();
         });
+    }
+
+    /// `rec-rs stop` prints the files it finds in the pidfile: keep it up to
+    /// date when the recording starts another part.
+    fn sync_pidfile(&mut self) {
+        let Some(s) = self.st.recording.as_mut().filter(|_| self.st.settings.split_minutes > 0) else { return };
+        let files = s.files();
+        if files.len() > s.outputs.len() {
+            let _ = std::fs::write(record::pidfile_path(), record::pidfile_text(&files));
+            s.outputs = files;
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -904,7 +1651,24 @@ impl App {
         if let Some(s) = self.st.preview.take() {
             let _ = s.finish();
         }
+        self.cancel_preparing();
         self.st.live.stop_all();
+        // End the broadcast now; it doesn't end by itself. If YouTube takes
+        // too long, the next Go Live goes on in it.
+        for s in std::mem::take(&mut self.st.streams) {
+            s.stopped.store(true, Ordering::SeqCst);
+            if let Some(b) = &s.x_broadcast {
+                let _ = crate::accounts::x::end(&self.st.accounts, b);
+            }
+            if let Some(b) = s.broadcast {
+                let h = golive::end_broadcast(&self.st.accounts, b.id, s.was_live || b.resumed);
+                let end = Instant::now() + Duration::from_secs(5);
+                while !h.is_finished() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        self.take_notes();
         for h in self.st.replay_saves.drain(..) {
             let _ = h.join();
         }
@@ -918,6 +1682,7 @@ impl App {
             Cmd::TogglePause => self.toggle_pause(),
             Cmd::ShowWindow => self.show_main(el),
             Cmd::ShowSettings => self.show_settings(el),
+            Cmd::ShowChat => self.show_chat(el),
             Cmd::RevealLast => {
                 if let Some(f) = &self.st.last_file {
                     macos::reveal(f);
@@ -926,6 +1691,19 @@ impl App {
             Cmd::OpenFolder => macos::open_folder(&self.st.settings.output_dir),
             Cmd::SaveReplay => self.save_replay(),
             Cmd::ToggleStream => self.toggle_stream(),
+            Cmd::Cover(c) => self.cover(c),
+            // It never uncovers what another card covers.
+            Cmd::ToggleBack if self.st.cover == Some(Cover::Back) => {
+                let under = self.under_back;
+                self.cover(under);
+            }
+            Cmd::ToggleBack => {
+                let under = self.st.cover;
+                self.cover(Some(Cover::Back));
+                self.under_back = under;
+            }
+            Cmd::SyncStreams => self.sync_streams(),
+            Cmd::UpdateTitle => self.update_title(),
             // Sparkle can't update a copy that needs moving: offer the move instead.
             Cmd::StartUpdater if install::needs_move() => {}
             Cmd::StartUpdater => updater::start(),
@@ -954,6 +1732,20 @@ impl App {
             t.step(self);
             self.selftest = Some(t);
         }
+        if let Some(shot) = self.shot.take_if(|s| self.launched.elapsed().as_secs_f64() > s.at)
+            && let Some(gpu) = &self.gpu
+        {
+            let st = &mut self.st;
+            if let Some(w) = &mut self.main {
+                shot.take(gpu, w, "main", |ui| ui::main_window(ui, st));
+            }
+            if let Some(w) = &mut self.settings_win {
+                shot.take(gpu, w, "settings", |ui| ui::settings_window(ui, st));
+            }
+            if let Some(w) = &mut self.chat_win {
+                shot.take(gpu, w, "chat", |ui| chat_ui::window(ui, st));
+            }
+        }
         if SIG_QUIT.swap(false, Ordering::SeqCst) {
             self.quit(el);
             return;
@@ -974,6 +1766,8 @@ impl App {
             push(Cmd::SaveReplay);
         }
         self.sync_live();
+        self.finish_going_live();
+        self.take_notes();
         let cmds: Vec<Cmd> = std::mem::take(&mut *QUEUE.lock().unwrap());
         let ui_cmds = std::mem::take(&mut self.st.cmds);
         for c in cmds.into_iter().chain(ui_cmds) {
@@ -1001,10 +1795,22 @@ impl App {
             }
         }
         let failed = self.st.recording.as_ref().is_some_and(|s| s.failed());
+        let by_user = self.st.recording.as_ref().or(self.st.preview.as_ref()).is_some_and(|s| s.failed() && s.stopped_by_user());
+        if by_user {
+            // They want nothing of the screen to go out.
+            self.halted = true;
+            self.cancel_preparing();
+            for s in std::mem::take(&mut self.st.streams) {
+                self.end_stream(s);
+            }
+            self.drop_golive_card();
+        }
         if failed {
             let err = self.st.recording.as_ref().and_then(|s| s.error()).unwrap_or_default();
             self.stop_recording();
             self.st.error = Some(format!("Recording stopped: {err}"));
+            let rest = if self.st.streaming() { " The stream goes on." } else { "" };
+            alerts::send("The recording stopped", &format!("{}.{rest}", capitalized(&err)));
         }
         if self.st.preview.as_ref().is_some_and(|s| s.failed()) {
             let err = self.st.preview.as_ref().and_then(|s| s.error()).unwrap_or_default();
@@ -1028,7 +1834,15 @@ impl App {
         for (m, l) in self.st.meters.iter_mut().zip(lv) {
             m.feed(l, dt);
         }
+        self.warn_muted(dt);
         self.sync_preview();
+        self.sync_chat();
+        self.watch();
+        self.sync_pidfile();
+        self.sync_late_camera();
+        self.sync_viewers();
+        self.sync_back_hotkey();
+        self.st.apply_card();
         self.st.apply_pip();
         self.st.apply_volumes();
         self.st.apply_hide();
@@ -1072,15 +1886,17 @@ impl App {
             }
             self.st.frames_shown += 1;
         }
-        let win = if is_main { self.main.as_mut() } else { self.settings_win.as_mut() };
-        let Some(win) = win else { return };
+        let windows = [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Chat, &mut self.chat_win)];
+        let Some((kind, win)) = windows.into_iter().find_map(|(k, w)| w.as_mut().filter(|w| w.window.id() == which).map(|w| (k, w))) else {
+            return;
+        };
         let input = win.egui.take_egui_input(&win.window);
         let st = &mut self.st;
         let out = win.ctx.run_ui(input, |ui| {
-            if is_main {
-                ui::main_window(ui, st);
-            } else {
-                ui::settings_window(ui, st);
+            match kind {
+                Which::Main => ui::main_window(ui, st),
+                Which::Settings => ui::settings_window(ui, st),
+                Which::Chat => chat_ui::window(ui, st),
             }
         });
         win.egui.handle_platform_output(&win.window, out.platform_output);
@@ -1088,62 +1904,77 @@ impl App {
         win.repaint_at = if delay < Duration::from_secs(60) { Some(Instant::now() + delay) } else { None };
         let ppp = out.pixels_per_point;
         let prims = win.ctx.tessellate(out.shapes, ppp);
-        // Upload every frame, even when the surface frame is skipped, or a
-        // later partial update targets a texture that was never allocated.
-        for (id, deltas) in &out.textures_delta.set {
-            for d in deltas {
-                win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
-            }
-        }
         let frame = match win.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             _ => {
                 win.surface.configure(&gpu.device, &win.config);
-                for id in &out.textures_delta.free {
-                    win.renderer.free_texture(id);
-                }
+                update_textures(gpu, win, &out.textures_delta);
                 return;
             }
         };
         let (x, y) = theme::TRAFFIC_LIGHTS;
         macos::inset_traffic_lights(&win.window, x, y);
         let view = frame.texture.create_view(&Default::default());
-        let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [win.config.width, win.config.height], pixels_per_point: ppp };
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        let extra = win.renderer.update_buffers(&gpu.device, &gpu.queue, &mut enc, &prims, &sd);
-        {
-            let bg = theme::palette(win.ctx.theme() == egui::Theme::Dark).window;
-            let [r, g, b, _] = bg.to_normalized_gamma_f32();
-            let mut pass = enc
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("egui"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            win.renderer.render(&mut pass, &prims, &sd);
-        }
-        gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+        let px = [win.config.width, win.config.height];
+        draw(gpu, win, &view, px, ppp, &prims, &out.textures_delta);
         win.window.pre_present_notify();
         gpu.queue.present(frame);
-        for id in &out.textures_delta.free {
-            win.renderer.free_texture(id);
-        }
         // Drag the window by the toolbar (the titlebar is transparent).
         if ui::take_drag_request() {
             let _ = win.window.drag_window();
         }
+    }
+}
+
+/// Upload every frame's textures, even when the frame itself is skipped, or
+/// a later partial update targets a texture that was never allocated.
+fn update_textures(gpu: &Gpu, win: &mut Win, delta: &egui::TexturesDelta) {
+    for (id, deltas) in &delta.set {
+        for d in deltas {
+            win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
+        }
+    }
+    for id in &delta.free {
+        win.renderer.free_texture(id);
+    }
+}
+
+/// Draw one egui frame of `win` into `view`.
+fn draw(gpu: &Gpu, win: &mut Win, view: &wgpu::TextureView, px: [u32; 2], ppp: f32, prims: &[egui::ClippedPrimitive], delta: &egui::TexturesDelta) {
+    for (id, deltas) in &delta.set {
+        for d in deltas {
+            win.renderer.update_texture(&gpu.device, &gpu.queue, *id, d);
+        }
+    }
+    let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: px, pixels_per_point: ppp };
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let extra = win.renderer.update_buffers(&gpu.device, &gpu.queue, &mut enc, prims, &sd);
+    {
+        let bg = theme::palette(win.ctx.theme() == egui::Theme::Dark).window;
+        let [r, g, b, _] = bg.to_normalized_gamma_f32();
+        let mut pass = enc
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+        win.renderer.render(&mut pass, prims, &sd);
+    }
+    gpu.queue.submit(extra.into_iter().chain([enc.finish()]));
+    for id in &delta.free {
+        win.renderer.free_texture(id);
     }
 }
 
@@ -1175,6 +2006,9 @@ impl ApplicationHandler for App {
         } else {
             self.show_main(el);
         }
+        if self.st.settings.chat_open && self.main_visible {
+            self.show_chat(el);
+        }
         if self.start_recording {
             push(Cmd::ToggleRecording);
         }
@@ -1192,45 +2026,55 @@ impl ApplicationHandler for App {
         {
             w.window.request_redraw();
         }
-        if let Some(w) = &self.settings_win {
+        for w in [&self.settings_win, &self.chat_win].into_iter().flatten() {
             w.window.request_redraw();
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let is_main = self.main.as_ref().is_some_and(|w| w.window.id() == id);
-        let win = if is_main { self.main.as_mut() } else { self.settings_win.as_mut() };
-        let Some(win) = win else { return };
+        let Some((which, win)) = self.win(id) else { return };
         let resp = win.egui.on_window_event(&win.window, &event);
         match event {
             WindowEvent::CloseRequested => {
-                if is_main {
-                    self.hide_main();
-                } else {
-                    self.settings_win = None;
+                match which {
+                    Which::Main => self.hide_main(),
+                    Which::Settings => self.settings_win = None,
+                    Which::Chat => {
+                        self.chat_win = None;
+                        self.st.settings.chat_open = false;
+                        let _ = self.st.settings.save();
+                    }
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let s = win.window.inner_size();
                 win.config.width = s.width.max(1);
                 win.config.height = s.height.max(1);
-                if let Some(g) = &self.gpu {
+                win.window.request_redraw();
+                let win = match which {
+                    Which::Main => &self.main,
+                    Which::Settings => &self.settings_win,
+                    Which::Chat => &self.chat_win,
+                };
+                if let (Some(g), Some(win)) = (&self.gpu, win) {
                     win.surface.configure(&g.device, &win.config);
                 }
-                win.window.request_redraw();
             }
             WindowEvent::Occluded(o) => {
                 win.occluded = o;
                 if !o {
                     win.window.request_redraw();
                 }
-                if is_main {
+                if which == Which::Main {
                     preview::set_wanted(self.main_visible && !o);
                 }
             }
             WindowEvent::ThemeChanged(_) => {
                 theme::set_accent(theme::system_accent());
                 theme::apply(&win.ctx);
+                if which == Which::Chat {
+                    theme::add_world_font(&win.ctx);
+                }
                 win.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -1259,7 +2103,7 @@ impl ApplicationHandler for App {
         let mut next = now + Duration::from_millis(if live { 100 } else { 250 });
         // The occlusion event only reports changes (not a window created
         // while the screen is locked): ask AppKit each pass.
-        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false)] {
+        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false), (self.chat_win.as_mut(), false)] {
             if let Some(w) = w {
                 let o = macos::is_occluded(&w.window);
                 if o != w.occluded {
@@ -1270,9 +2114,11 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        for w in [self.main.as_mut(), self.settings_win.as_mut()].into_iter().flatten() {
+        for (w, animated) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), true), (self.chat_win.as_mut(), false)] {
+            let Some(w) = w else { continue };
             let visible = w.window.is_visible().unwrap_or(true) && !w.occluded;
-            if live && visible {
+            // The chat only changes when a message comes in, which wakes us.
+            if live && visible && animated {
                 // Timer, meters: ~15 fps; preview frames wake us on arrival.
                 w.window.request_redraw();
             }
@@ -1298,6 +2144,8 @@ struct SelfTest {
     step: u32,
     /// Start time of the preview session before an overlay change.
     session_before: Option<Instant>,
+    /// Chat messages printed.
+    seen: usize,
 }
 
 impl SelfTest {
@@ -1419,7 +2267,7 @@ impl SelfTest {
                         let Some(st) = &s.status else { continue };
                         println!(
                             "selftest: stream {} live={} state={} bitrate={:.1}Mb/s dropped={} reconnects={}",
-                            crate::live::destination_name(&s.url),
+                            s.dest.name(),
                             st.live,
                             st.state,
                             st.bitrate / 1e6,
@@ -1431,6 +2279,264 @@ impl SelfTest {
                     self.step = 6;
                 }
                 _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=interrupt (with REC_TEST_PATTERN): stream and
+        // record, then stop the capture the way macOS does. The recording
+        // and the stream must both carry on. With REC_SELFTEST_FAIL the
+        // recording fails instead, and only the stream carries on. With
+        // "record_streams" in the settings, Go Live and Stop Streaming start
+        // and stop the recording.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("interrupt") {
+            let report = |app: &App, what: &str| {
+                let sess = app.st.recording.as_ref().or(app.st.preview.as_ref());
+                println!(
+                    "selftest: {what} t={t:.1} recording={} recorded={:.1} capturing={} error={:?}",
+                    app.st.recording.is_some(),
+                    app.st.recording.as_ref().map_or(0.0, |r| r.recorded_secs()),
+                    sess.is_some(),
+                    app.st.error
+                );
+                for s in &app.st.streams {
+                    let Some(st) = &s.status else { continue };
+                    println!("selftest: {what} stream live={} state={} bitrate={:.2}Mb/s", st.live, st.state, st.bitrate / 1e6);
+                }
+            };
+            match self.step {
+                0 if t > 2.0 => {
+                    push(Cmd::ToggleStream);
+                    self.step = 1;
+                }
+                1 if t > 4.0 => {
+                    if !app.st.settings.record_streams {
+                        push(Cmd::ToggleRecording);
+                    }
+                    self.step = 2;
+                }
+                2 if t > 9.0 => {
+                    report(app, "before");
+                    match &app.st.recording {
+                        Some(r) if std::env::var_os("REC_SELFTEST_FAIL").is_some() => r.fail("the self-test failed it"),
+                        _ => crate::synth::interrupt(),
+                    }
+                    self.step = 3;
+                }
+                3 if t > 19.0 => {
+                    report(app, "after");
+                    if app.st.settings.record_streams {
+                        push(Cmd::ToggleStream);
+                    } else if app.st.recording.is_some() {
+                        push(Cmd::ToggleRecording);
+                    }
+                    self.step = 4;
+                }
+                4 if t > 21.0 && !app.st.finishing && app.st.recording.is_none() => {
+                    println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=accounts (with scripts/fakeapis.py as
+        // REC_TEST_API): sign in to YouTube and Twitch, go live on both with
+        // a title, change it, stop, and go live again.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("accounts") {
+            use crate::accounts::{Client, Service};
+            let both = Service::ALL.iter().all(|s| app.st.accounts.signed_in(*s));
+            let live = app.st.streams.iter().filter(|s| s.status.as_ref().is_some_and(|s| s.live)).count();
+            match self.step {
+                0 if t > 1.0 => {
+                    for s in Service::ALL {
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into(), bearer: "test-bearer".into() })).unwrap();
+                        app.st.accounts.sign_in(s, macos::open_url);
+                    }
+                    self.step = 1;
+                }
+                1 if both || t > 12.0 => {
+                    for s in Service::ALL {
+                        println!("selftest: {} {:?} error={:?}", s.name(), app.st.accounts.state(s), app.st.accounts.error(s));
+                    }
+                    push(Cmd::ToggleStream);
+                    self.step = 2;
+                }
+                2 if (live == app.st.streams.len() && live > 0 && app.st.streams.iter().all(|s| !s.starting_on_x())) || t > 30.0 => {
+                    println!("selftest: live on {live} of {} error={:?}", app.st.streams.len(), app.st.error);
+                    println!("selftest: broadcast={:?}", app.st.settings.open_broadcast);
+                    app.st.settings.stream_title = "Second title".into();
+                    push(Cmd::UpdateTitle);
+                    self.step = 3;
+                    self.t0 = Some(Instant::now());
+                }
+                3 if t > 8.0 => {
+                    push(Cmd::ToggleStream);
+                    self.step = 4;
+                }
+                4 if t > 10.0 && (app.st.settings.open_broadcast.is_none() || t > 30.0) => {
+                    println!("selftest: stopped streams={} broadcast={:?} error={:?}", app.st.streams.len(), app.st.settings.open_broadcast, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=chat (with scripts/fakeapis.py): sign in, go live
+        // with the chat window open, and print the chat as it changes. The
+        // script that runs this sends the messages and the trouble. It ends
+        // when a message says "goodbye".
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("chat") {
+            use crate::accounts::{Client, Service};
+            let both = Service::ALL.iter().all(|s| app.st.accounts.signed_in(*s));
+            app.st.chat.view(|l| {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+                for m in l.messages.iter().skip(self.seen) {
+                    println!("selftest: + {now:.2} {} {}", m.service.name(), m.text);
+                }
+                self.seen = l.messages.len();
+            });
+            match self.step {
+                0 if t > 1.0 => {
+                    push(Cmd::ShowChat);
+                    for s in Service::ALL {
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into(), bearer: "test-bearer".into() })).unwrap();
+                        app.st.accounts.sign_in(s, macos::open_url);
+                    }
+                    self.step = 1;
+                }
+                1 if both => {
+                    push(Cmd::ToggleStream);
+                    self.step = 2;
+                }
+                2 if app.st.chat.view(|l| l.status.iter().all(|s| *s == crate::chat::Status::On)) && app.st.streams.iter().all(|s| !s.starting_on_x()) => {
+                    println!("selftest: chat on at {t:.1}");
+                    self.step = 3;
+                }
+                3 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "say it")) => {
+                    app.st.say(crate::chat::To::All, "hello from Rec".into());
+                    self.step = 4;
+                }
+                4 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "goodbye")) => {
+                    app.st.chat.view(|l| {
+                        for m in &l.messages {
+                            println!("selftest: {} {}: {} {:?} {:?} removed={}", m.service.name(), m.user, m.text, m.kind, m.badges, m.removed);
+                        }
+                        println!("selftest: status={:?} error={:?}", l.status, l.error);
+                    });
+                    // Signed out, then in again and changed their mind: no
+                    // sign-in may be left.
+                    app.st.accounts.sign_out(Service::Twitch);
+                    app.st.accounts.sign_in(Service::Twitch, |_| {});
+                    app.st.accounts.cancel_sign_in(Service::Twitch);
+                    self.step = 5;
+                    self.t0 = Some(Instant::now());
+                }
+                5 if t > 2.0 => {
+                    push(Cmd::Quit);
+                    self.step = 6;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=edges: going live and stopping at awkward moments,
+        // with the settings' two servers and a third (Kick) without a key.
+        // Each line says what should be true.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("edges") {
+            let say = |app: &App, what: &str, ok: bool| {
+                println!("selftest: {} {what} (streams={} going_live={} cover={:?} error={:?})", if ok { "ok" } else { "BAD" }, app.st.streams.len(), app.st.going_live, app.st.cover, app.st.error);
+            };
+            let kick = |app: &mut App, on: bool| app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "kick").for_each(|d| d.enabled = on);
+            let soon = |c: Option<Cover>| matches!(c, Some(Cover::Soon(_)));
+            if t < 2.0 + self.step as f64 * 1.5 {
+                return;
+            }
+            self.step += 1;
+            match self.step {
+                1 => {
+                    kick(app, true);
+                    push(Cmd::ToggleStream);
+                }
+                2 => {
+                    say(app, "a Go Live that fails leaves no card and no stream", app.st.cover.is_none() && !app.st.streaming() && app.st.error.is_some());
+                    kick(app, false);
+                    // Go Live, and Stop before it got anywhere.
+                    push(Cmd::ToggleStream);
+                    push(Cmd::ToggleStream);
+                }
+                3 => {
+                    say(app, "one that is cancelled does neither", app.st.cover.is_none() && !app.st.streaming() && !app.st.going_live);
+                    push(Cmd::ToggleStream);
+                }
+                4 => {
+                    say(app, "Go Live starts behind the card", soon(app.st.cover) && app.st.streams.len() == 2);
+                    push(Cmd::ToggleBack);
+                }
+                5 => {
+                    say(app, "the break shortcut covers the countdown", app.st.cover == Some(Cover::Back));
+                    push(Cmd::ToggleBack);
+                }
+                6 => {
+                    say(app, "and gives it back instead of the screen", soon(app.st.cover));
+                    app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = false);
+                    push(Cmd::SyncStreams);
+                }
+                7 => {
+                    say(app, "one platform goes, the other stays", app.st.streams.len() == 1);
+                    // On again, and Stop Streaming while it is getting ready.
+                    app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = true);
+                    push(Cmd::SyncStreams);
+                    push(Cmd::ToggleStream);
+                }
+                8 | 9 => say(app, "Stop Streaming stops the one that was coming, too", !app.st.streaming() && !app.st.going_live && app.st.cover.is_none()),
+                10 => push(Cmd::Quit),
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=golive: a stream the way people run one, for
+        // scripts/golivecheck.py. Go live on two platforms behind a card,
+        // record, uncover, turn on a camera the recording began without, take
+        // a break, and turn one platform off and on again. Each step prints
+        // the recording's time.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("golive") {
+            let steps: [(f64, &str); 10] =
+                [(2.0, "live"), (5.0, "record"), (9.0, "uncover"), (12.0, "camera"), (17.0, "break"), (20.0, "back"), (23.0, "off"), (28.0, "on"), (34.0, "stop recording"), (36.0, "stop")];
+            let Some(&(at, what)) = steps.get(self.step as usize) else {
+                if self.step == 10 && t > 38.0 && !app.st.finishing {
+                    println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step += 1;
+                }
+                return;
+            };
+            if t < at {
+                return;
+            }
+            self.step += 1;
+            let twitch = |app: &mut App, on: bool| {
+                app.st.settings.stream_dests.iter_mut().filter(|d| d.dest == "twitch").for_each(|d| d.enabled = on);
+                push(Cmd::SyncStreams);
+            };
+            println!(
+                "selftest: {what} recorded={:.3} encodes={} streams={} viewers={:?} cover={:?}",
+                app.st.recording.as_ref().map_or(0.0, |r| r.recorded_secs()),
+                app.st.live.encodes(),
+                app.st.streams.len(),
+                app.st.viewers(),
+                app.st.cover.is_some()
+            );
+            match what {
+                "live" => push(Cmd::ToggleStream),
+                "record" | "stop recording" => push(Cmd::ToggleRecording),
+                "uncover" => push(Cmd::Cover(None)),
+                "camera" => app.st.settings.scene = Scene::ScreenCam,
+                "break" | "back" => push(Cmd::ToggleBack),
+                "off" => twitch(app, false),
+                "on" => twitch(app, true),
+                _ => push(Cmd::ToggleStream),
             }
             return;
         }
@@ -1605,6 +2711,50 @@ pub fn run(start_recording: bool, settings: bool, window: Option<u32>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_display_keeps_its_identity() {
+        let (external, laptop, tv) = (7, 1, 9);
+        let listed = [external, laptop, tv];
+        assert_eq!(find_display(&listed, &listed, 1, None), Some((1, external)));
+        // The external one is unplugged: number 1 is the laptop's now, and
+        // that isn't what was picked.
+        assert_eq!(find_display(&[laptop, tv], &listed, 1, Some((1, external))), None);
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 1, Some((1, external))), None, "also with a fresh list");
+        // The others only change their numbers.
+        assert_eq!(find_display(&[laptop, tv], &listed, 3, Some((3, tv))), Some((2, tv)));
+        // Back again, in another order.
+        assert_eq!(find_display(&[laptop, external], &listed, 1, Some((1, external))), Some((2, external)));
+        // Picking another one from the list replaces it.
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 2, Some((1, external))), Some((2, tv)));
+        assert_eq!(find_display(&[laptop], &[laptop], 4, None), None);
+        assert_eq!(find_display(&[], &[], 0, None), None);
+        // The setting follows it: gone, back in another place, then picked anew.
+        assert_eq!(new_number(&[laptop, tv], 1, Some((1, external))), Some(0));
+        assert_eq!(find_display(&[laptop, tv], &[laptop, tv], 0, Some((0, external))), None);
+        assert_eq!(new_number(&[laptop, tv, external], 0, Some((0, external))), Some(3));
+        assert_eq!(new_number(&[laptop, tv], 2, Some((1, external))), None);
+        assert_eq!(new_number(&[], 1, Some((1, external))), None, "the list couldn't be read");
+    }
+
+    #[test]
+    fn talking_while_muted_is_told_once() {
+        let run = |levels: &[(f32, f32)]| {
+            let (mut t, mut told) = (0.0, 0);
+            for &(db, secs) in levels {
+                for _ in 0..(secs * 10.0) as usize {
+                    let (next, tell) = muted_talk(t, db, 0.1);
+                    t = next;
+                    told += tell as u32;
+                }
+            }
+            told
+        };
+        assert_eq!(run(&[(-60.0, 60.0)]), 0, "a quiet room");
+        assert_eq!(run(&[(-20.0, 0.5), (-60.0, 5.0), (-10.0, 1.0), (-60.0, 5.0)]), 0, "a cough, then a door");
+        assert_eq!(run(&[(-30.0, 1.5), (-60.0, 0.6), (-30.0, 2.0)]), 1, "talking with a pause");
+        assert_eq!(run(&[(-30.0, 60.0)]), 1, "not again and again");
+    }
 
     #[test]
     fn missing_permissions_banner_points_at_its_button() {
