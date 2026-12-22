@@ -8,6 +8,7 @@
 //! preview and recording sessions and while the window is closed.
 
 mod alerts;
+mod chat_ui;
 mod dock;
 mod golive;
 mod install;
@@ -44,6 +45,7 @@ pub enum Cmd {
     TogglePause,
     ShowWindow,
     ShowSettings,
+    ShowChat,
     RevealLast,
     OpenFolder,
     SaveReplay,
@@ -219,6 +221,9 @@ pub struct State {
     pub title_sent: String,
     /// The YouTube and Twitch sign-ins.
     pub accounts: crate::accounts::Accounts,
+    /// The platforms' chats, and the reply being typed.
+    pub chat: crate::chat::Chat,
+    pub chat_text: String,
     /// App registrations being typed in the settings.
     pub client_inputs: [crate::accounts::Client; 2],
     /// The service whose app registration is being replaced.
@@ -272,6 +277,16 @@ impl State {
     pub fn delete_stream_key(&mut self, url: &str) {
         let _ = crate::live::keychain::delete(url);
         self.key_saved.insert(url.to_string(), false);
+    }
+
+    /// The chat of the YouTube broadcast Rec made.
+    fn broadcast_chat(&self) -> Option<String> {
+        self.streams.iter().filter_map(|s| s.broadcast.as_ref()).find_map(|b| b.chat.clone())
+    }
+
+    /// Send a chat message.
+    pub fn say(&self, to: crate::chat::To, text: String) {
+        self.chat.say(&self.accounts, to, self.broadcast_chat(), text);
     }
 
     pub fn streaming(&self) -> bool {
@@ -381,10 +396,21 @@ fn capitalized(text: &str) -> String {
 /// A finalized recording: (file, outcome).
 type Finished = (PathBuf, Result<Stats, String>);
 
+/// Rec's windows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Main,
+    Settings,
+    Chat,
+}
+
 struct App {
     gpu: Option<Gpu>,
     main: Option<Win>,
     settings_win: Option<Win>,
+    chat_win: Option<Win>,
+    /// The chat window's place, applied when it changes.
+    chat_floats: bool,
     main_visible: bool,
     st: State,
     menubar: Option<menubar::MenuBar>,
@@ -513,6 +539,8 @@ impl App {
             going_live: false,
             title_sent: String::new(),
             accounts: crate::accounts::Accounts::new(wake),
+            chat: crate::chat::Chat::new(wake),
+            chat_text: String::new(),
             client_inputs: Default::default(),
             client_edit: None,
             key_inputs: Default::default(),
@@ -535,6 +563,8 @@ impl App {
             gpu: None,
             main: None,
             settings_win: None,
+            chat_win: None,
+            chat_floats: false,
             main_visible: true,
             st,
             menubar: None,
@@ -700,6 +730,42 @@ impl App {
         if !background() {
             macos::activate();
         }
+    }
+
+    fn show_chat(&mut self, el: &ActiveEventLoop) {
+        if self.chat_win.is_none() {
+            let w = self.open_window(el, "Rec Chat", (380.0, 640.0), (280.0, 260.0));
+            theme::add_world_font(&w.ctx);
+            self.chat_win = Some(w);
+            self.chat_floats = false;
+            self.st.settings.chat_open = true;
+            let _ = self.st.settings.save();
+        }
+        if let Some(w) = &self.chat_win {
+            if !background() {
+                w.window.focus_window();
+            }
+            w.window.request_redraw();
+        }
+    }
+
+    /// Run the chats while their window is open, and keep it in its place.
+    fn sync_chat(&mut self) {
+        let chat = self.st.broadcast_chat();
+        self.st.chat.sync(&self.st.accounts, self.chat_win.is_some(), chat.as_deref());
+        if let Some(w) = &self.chat_win
+            && self.chat_floats != self.st.settings.chat_on_top
+        {
+            self.chat_floats = self.st.settings.chat_on_top;
+            macos::set_floating(&w.window, self.chat_floats);
+        }
+    }
+
+    /// The window with this ID.
+    fn win(&mut self, id: WindowId) -> Option<(Which, &mut Win)> {
+        [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Chat, &mut self.chat_win)]
+            .into_iter()
+            .find_map(|(which, w)| w.as_mut().filter(|w| w.window.id() == id).map(|w| (which, w)))
     }
 
     fn options(&mut self, output: Option<&std::path::Path>) -> Result<(record::Options, Option<crate::screen::Target>)> {
@@ -1223,6 +1289,7 @@ impl App {
             Cmd::TogglePause => self.toggle_pause(),
             Cmd::ShowWindow => self.show_main(el),
             Cmd::ShowSettings => self.show_settings(el),
+            Cmd::ShowChat => self.show_chat(el),
             Cmd::RevealLast => {
                 if let Some(f) = &self.st.last_file {
                     macos::reveal(f);
@@ -1269,6 +1336,9 @@ impl App {
             }
             if let Some(w) = &mut self.settings_win {
                 shot.take(gpu, w, "settings", |ui| ui::settings_window(ui, st));
+            }
+            if let Some(w) = &mut self.chat_win {
+                shot.take(gpu, w, "chat", |ui| chat_ui::window(ui, st));
             }
         }
         if SIG_QUIT.swap(false, Ordering::SeqCst) {
@@ -1358,6 +1428,7 @@ impl App {
             m.feed(l, dt);
         }
         self.sync_preview();
+        self.sync_chat();
         self.watch();
         self.sync_pidfile();
         self.st.apply_pip();
@@ -1403,15 +1474,17 @@ impl App {
             }
             self.st.frames_shown += 1;
         }
-        let win = if is_main { self.main.as_mut() } else { self.settings_win.as_mut() };
-        let Some(win) = win else { return };
+        let windows = [(Which::Main, &mut self.main), (Which::Settings, &mut self.settings_win), (Which::Chat, &mut self.chat_win)];
+        let Some((kind, win)) = windows.into_iter().find_map(|(k, w)| w.as_mut().filter(|w| w.window.id() == which).map(|w| (k, w))) else {
+            return;
+        };
         let input = win.egui.take_egui_input(&win.window);
         let st = &mut self.st;
         let out = win.ctx.run_ui(input, |ui| {
-            if is_main {
-                ui::main_window(ui, st);
-            } else {
-                ui::settings_window(ui, st);
+            match kind {
+                Which::Main => ui::main_window(ui, st),
+                Which::Settings => ui::settings_window(ui, st),
+                Which::Chat => chat_ui::window(ui, st),
             }
         });
         win.egui.handle_platform_output(&win.window, out.platform_output);
@@ -1521,6 +1594,9 @@ impl ApplicationHandler for App {
         } else {
             self.show_main(el);
         }
+        if self.st.settings.chat_open && self.main_visible {
+            self.show_chat(el);
+        }
         if self.start_recording {
             push(Cmd::ToggleRecording);
         }
@@ -1538,45 +1614,55 @@ impl ApplicationHandler for App {
         {
             w.window.request_redraw();
         }
-        if let Some(w) = &self.settings_win {
+        for w in [&self.settings_win, &self.chat_win].into_iter().flatten() {
             w.window.request_redraw();
         }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let is_main = self.main.as_ref().is_some_and(|w| w.window.id() == id);
-        let win = if is_main { self.main.as_mut() } else { self.settings_win.as_mut() };
-        let Some(win) = win else { return };
+        let Some((which, win)) = self.win(id) else { return };
         let resp = win.egui.on_window_event(&win.window, &event);
         match event {
             WindowEvent::CloseRequested => {
-                if is_main {
-                    self.hide_main();
-                } else {
-                    self.settings_win = None;
+                match which {
+                    Which::Main => self.hide_main(),
+                    Which::Settings => self.settings_win = None,
+                    Which::Chat => {
+                        self.chat_win = None;
+                        self.st.settings.chat_open = false;
+                        let _ = self.st.settings.save();
+                    }
                 }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let s = win.window.inner_size();
                 win.config.width = s.width.max(1);
                 win.config.height = s.height.max(1);
-                if let Some(g) = &self.gpu {
+                win.window.request_redraw();
+                let win = match which {
+                    Which::Main => &self.main,
+                    Which::Settings => &self.settings_win,
+                    Which::Chat => &self.chat_win,
+                };
+                if let (Some(g), Some(win)) = (&self.gpu, win) {
                     win.surface.configure(&g.device, &win.config);
                 }
-                win.window.request_redraw();
             }
             WindowEvent::Occluded(o) => {
                 win.occluded = o;
                 if !o {
                     win.window.request_redraw();
                 }
-                if is_main {
+                if which == Which::Main {
                     preview::set_wanted(self.main_visible && !o);
                 }
             }
             WindowEvent::ThemeChanged(_) => {
                 theme::set_accent(theme::system_accent());
                 theme::apply(&win.ctx);
+                if which == Which::Chat {
+                    theme::add_world_font(&win.ctx);
+                }
                 win.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -1605,7 +1691,7 @@ impl ApplicationHandler for App {
         let mut next = now + Duration::from_millis(if live { 100 } else { 250 });
         // The occlusion event only reports changes (not a window created
         // while the screen is locked): ask AppKit each pass.
-        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false)] {
+        for (w, main) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), false), (self.chat_win.as_mut(), false)] {
             if let Some(w) = w {
                 let o = macos::is_occluded(&w.window);
                 if o != w.occluded {
@@ -1616,9 +1702,11 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        for w in [self.main.as_mut(), self.settings_win.as_mut()].into_iter().flatten() {
+        for (w, animated) in [(self.main.as_mut(), true), (self.settings_win.as_mut(), true), (self.chat_win.as_mut(), false)] {
+            let Some(w) = w else { continue };
             let visible = w.window.is_visible().unwrap_or(true) && !w.occluded;
-            if live && visible {
+            // The chat only changes when a message comes in, which wakes us.
+            if live && visible && animated {
                 // Timer, meters: ~15 fps; preview frames wake us on arrival.
                 w.window.request_redraw();
             }
@@ -1644,6 +1732,8 @@ struct SelfTest {
     step: u32,
     /// Start time of the preview session before an overlay change.
     session_before: Option<Instant>,
+    /// Chat messages printed.
+    seen: usize,
 }
 
 impl SelfTest {
@@ -1874,6 +1964,55 @@ impl SelfTest {
                 }
                 4 if t > 10.0 && (app.st.settings.open_broadcast.is_none() || t > 30.0) => {
                     println!("selftest: stopped streams={} broadcast={:?} error={:?}", app.st.streams.len(), app.st.settings.open_broadcast, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=chat (with scripts/fakeapis.py): sign in, go live
+        // with the chat window open, and print the chat as it changes. The
+        // script that runs this sends the messages and the trouble. It ends
+        // when a message says "goodbye".
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("chat") {
+            use crate::accounts::{Client, Service};
+            let both = Service::ALL.iter().all(|s| app.st.accounts.signed_in(*s));
+            app.st.chat.view(|l| {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+                for m in l.messages.iter().skip(self.seen) {
+                    println!("selftest: + {now:.2} {} {}", m.service.name(), m.text);
+                }
+                self.seen = l.messages.len();
+            });
+            match self.step {
+                0 if t > 1.0 => {
+                    push(Cmd::ShowChat);
+                    for s in Service::ALL {
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into() })).unwrap();
+                        app.st.accounts.sign_in(s, macos::open_url);
+                    }
+                    self.step = 1;
+                }
+                1 if both => {
+                    push(Cmd::ToggleStream);
+                    self.step = 2;
+                }
+                2 if app.st.chat.view(|l| l.status.iter().all(|s| *s == crate::chat::Status::On)) => {
+                    println!("selftest: chat on at {t:.1}");
+                    self.step = 3;
+                }
+                3 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "say it")) => {
+                    app.st.say(crate::chat::To::Both, "hello from Rec".into());
+                    self.step = 4;
+                }
+                4 if app.st.chat.view(|l| l.messages.iter().any(|m| m.text == "goodbye")) => {
+                    app.st.chat.view(|l| {
+                        for m in &l.messages {
+                            println!("selftest: {} {}: {} {:?} {:?} removed={}", m.service.name(), m.user, m.text, m.kind, m.badges, m.removed);
+                        }
+                        println!("selftest: status={:?} error={:?}", l.status, l.error);
+                    });
                     push(Cmd::Quit);
                     self.step = 5;
                 }

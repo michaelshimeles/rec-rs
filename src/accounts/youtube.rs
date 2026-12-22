@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use super::http::{self, Response};
-use super::{Accounts, Client, Service, Tokens};
+use super::{Accounts, Client, Service, Tokens, quota};
 
 /// Manage broadcasts and take part in their chat.
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.force-ssl";
@@ -170,8 +170,31 @@ const STREAM_TITLE: &str = "Rec";
 /// YouTube titles hold 100 characters.
 pub const TITLE_MAX: usize = 100;
 
+/// The day's units are gone.
+#[derive(Debug)]
+pub struct OutOfUnits;
+
+impl std::fmt::Display for OutOfUnits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let left = quota::secs_to_reset(super::now());
+        write!(f, "your Google project has used up YouTube's daily limit. It starts over in {}", crate::disk::duration(left as f64))
+    }
+}
+
+impl std::error::Error for OutOfUnits {}
+
+fn check_units(r: &Response) -> Result<()> {
+    if matches!(r.reason(), "quotaExceeded" | "dailyLimitExceeded") {
+        quota::exhausted();
+        return Err(OutOfUnits.into());
+    }
+    Ok(())
+}
+
 fn call(a: &Accounts, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    quota::spend(quota::cost(method, path));
     let r = a.call(Service::YouTube, method, &api(path), body)?;
+    check_units(&r)?;
     if r.reason() == "liveStreamingNotEnabled" {
         bail!("live streaming isn't on for this channel yet. Turn it on at youtube.com/features (it can take a day)");
     }
@@ -265,6 +288,37 @@ pub fn viewers(a: &Accounts, id: &str) -> Result<Option<u64>> {
     let v = call(a, "GET", &format!("videos?part=liveStreamingDetails&id={id}"), None)?;
     let n = &v["items"][0]["liveStreamingDetails"]["concurrentViewers"];
     Ok(n.as_u64().or_else(|| n.as_str().and_then(|s| s.parse().ok())))
+}
+
+/// The chat of a broadcast that is live on the channel, whoever made it.
+pub fn live_chat(a: &Accounts) -> Result<Option<String>> {
+    let b = call(a, "GET", "liveBroadcasts?part=snippet&broadcastStatus=active&broadcastType=all", None)?;
+    Ok(b["items"][0]["snippet"]["liveChatId"].as_str().map(str::to_string))
+}
+
+/// Open a response that keeps growing (the chat).
+pub fn stream(a: &Accounts, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    quota::spend(quota::cost("GET", "liveChat/messages/stream"));
+    let mut token = a.token(Service::YouTube, None)?;
+    for last in [false, true] {
+        // YouTube ends it after about 10 s, and says 30 at most.
+        let agent = http::agent(Some(Duration::from_secs(45)));
+        let mut r = agent.get(url).header("Authorization", &format!("Bearer {token}")).call().context("can't reach YouTube")?;
+        let status = r.status().as_u16();
+        if status == 200 {
+            return Ok(r);
+        }
+        if status == 401 && !last {
+            token = a.token(Service::YouTube, Some(&token))?;
+            continue;
+        }
+        let json: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or(Value::Null);
+        // Streamed errors come in an array.
+        let r = Response { status, json: if json.is_array() { json[0].clone() } else { json } };
+        check_units(&r)?;
+        bail!("YouTube chat: {}", r.message());
+    }
+    unreachable!()
 }
 
 /// Send a chat message as the signed-in person.

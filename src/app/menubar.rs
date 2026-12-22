@@ -37,6 +37,10 @@ define_class!(
         fn show_window(&self, _s: Option<&AnyObject>) {
             super::push(Cmd::ShowWindow);
         }
+        #[unsafe(method(showChat:))]
+        fn show_chat(&self, _s: Option<&AnyObject>) {
+            super::push(Cmd::ShowChat);
+        }
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _s: Option<&AnyObject>) {
             super::push(Cmd::ShowSettings);
@@ -118,6 +122,7 @@ impl MenuBar {
         menu.addItem(&stream);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item("Show Rec Window", Some(sel!(showWindow:)), ""));
+        menu.addItem(&item("Show Chat", Some(sel!(showChat:)), ""));
         menu.addItem(&item("Settings…", Some(sel!(showSettings:)), ","));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let reveal = item("Reveal Last Recording", Some(sel!(revealLast:)), "");
@@ -243,6 +248,7 @@ pub fn install_main_menu(mtm: MainThreadMarker) -> Retained<Target> {
             item("Close", Some(sel!(performClose:)), "w", false),
             NSMenuItem::separatorItem(mtm),
             item("Show Rec Window", Some(sel!(showWindow:)), "0", true),
+            item("Show Chat", Some(sel!(showChat:)), "j", true),
         ],
     );
     let main = NSMenu::new(mtm);

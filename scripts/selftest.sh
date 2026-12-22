@@ -249,6 +249,18 @@ if command -v mediamtx >/dev/null; then
 else
   echo "SKIP  app-capture-stops, app-recording-stops  (install mediamtx)"; skip=$((skip+1))
 fi
+# Accounts and chat, against a stand-in for the platforms' APIs: sign in,
+# go live with the fetched keys, and one chat window through expired tokens
+# and dropped connections.
+if command -v mediamtx >/dev/null; then
+  if scripts/chatcheck.py "$REC" "$OUT/chat" >"$OUT/chat.check" 2>&1; then
+    echo "PASS  app-chat  (YouTube and Twitch in one window, $(grep -c '^ok' "$OUT/chat.check") checks)"; pass=$((pass+1))
+  else
+    echo "FAIL  app-chat  (see $OUT/chat.check, $OUT/chat/app.log)"; fail=$((fail+1))
+  fi
+else
+  echo "SKIP  app-chat  (install mediamtx)"; skip=$((skip+1))
+fi
 # Quit like the Dock does (-[NSApp terminate:]) mid-recording: the app must
 # finalize the file first. Screen only, no mic or camera.
 if [ "${1:-}" != "--no-screen" ] && has "screen recording"; then

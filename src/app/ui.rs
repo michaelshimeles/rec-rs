@@ -43,7 +43,7 @@ fn section(ui: &mut Ui, title: &str) {
 }
 
 /// Toolbar strip: empty space drags the window.
-fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let rect = ui.max_rect();
     let bg = ui.interact(rect, ui.id().with("drag"), Sense::click_and_drag());
     if bg.drag_started() {
@@ -107,6 +107,9 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Settings…").on_hover_text("Output, codec, resolution, audio (⌘,)").clicked() {
                         st.cmds.push(Cmd::ShowSettings);
+                    }
+                    if ui.button("Chat").on_hover_text("YouTube and Twitch chat in one window. Viewers don't see it (⌘J)").clicked() {
+                        st.cmds.push(Cmd::ShowChat);
                     }
                     if !st.hotkey_ok {
                         ui.label(RichText::new("⇧⌘R unavailable").color(p.secondary));

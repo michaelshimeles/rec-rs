@@ -125,6 +125,10 @@ pub fn pal(ui: &egui::Ui) -> Palette {
 
 /// Inter (Regular/Medium/SemiBold) as the proportional family, egui's fonts as fallbacks.
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
+}
+
+fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes) in [
         ("Inter", INTER_REGULAR),
@@ -156,6 +160,22 @@ pub fn install_fonts(ctx: &egui::Context) {
         .insert(FontFamily::Name("semibold".into()), with("Inter-SemiBold"));
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
         mono.push("Inter".into());
+    }
+    fonts
+}
+
+/// Also cover the scripts people write chat messages in, with a font that
+/// comes with macOS (it is large, so only the chat window loads it).
+pub fn add_world_font(ctx: &egui::Context) {
+    static FONT: std::sync::OnceLock<Option<Arc<FontData>>> = std::sync::OnceLock::new();
+    let font = FONT.get_or_init(|| {
+        std::fs::read("/System/Library/Fonts/Supplemental/Arial Unicode.ttf").ok().map(|b| Arc::new(FontData::from_owned(b)))
+    });
+    let Some(font) = font else { return };
+    let mut fonts = fonts();
+    fonts.font_data.insert("world".into(), font.clone());
+    for list in fonts.families.values_mut() {
+        list.push("world".into());
     }
     ctx.set_fonts(fonts);
 }

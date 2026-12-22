@@ -8,6 +8,7 @@
 //! own, they are entered in the settings window and kept in the Keychain.
 
 pub mod http;
+pub mod quota;
 pub mod twitch;
 pub mod youtube;
 

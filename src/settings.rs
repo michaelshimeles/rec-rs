@@ -181,6 +181,12 @@ pub struct Settings {
     /// The YouTube broadcast that is on, to go on with it if Rec quits
     /// before ending it.
     pub open_broadcast: Option<String>,
+    /// The chat window: over other apps, its text size, where replies go,
+    /// and whether it was open.
+    pub chat_on_top: bool,
+    pub chat_size: f32,
+    pub chat_to: crate::chat::To,
+    pub chat_open: bool,
     /// Go Live also starts a recording, and Stop Streaming stops it.
     pub record_streams: bool,
     /// Live encode (replay buffer and streams).
@@ -248,6 +254,10 @@ impl Default for Settings {
             stream_title: String::new(),
             youtube_visibility: Default::default(),
             open_broadcast: None,
+            chat_on_top: true,
+            chat_size: 14.0,
+            chat_to: Default::default(),
+            chat_open: false,
             record_streams: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
@@ -422,6 +432,10 @@ impl Settings {
             split_minutes: d.split_minutes,
             output_dir: d.output_dir.clone(),
             record_streams: d.record_streams,
+            chat_on_top: d.chat_on_top,
+            chat_size: d.chat_size,
+            chat_to: d.chat_to,
+            chat_open: d.chat_open,
             stream_title: d.stream_title.clone(),
             youtube_visibility: d.youtube_visibility,
             open_broadcast: d.open_broadcast.clone(),

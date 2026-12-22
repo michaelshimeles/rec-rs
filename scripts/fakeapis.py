@@ -153,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
             elif b.get("drop"):
                 for s in S["sockets"]:
                     s.open = False
-                    s.h.connection.shutdown(2)
+                    try:
+                        s.h.connection.shutdown(2)
+                    except OSError:
+                        pass  # it had moved on already
             elif b.get("reconnect"):
                 for s in S["sockets"]:
                     if s.open:

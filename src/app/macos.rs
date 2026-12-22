@@ -93,6 +93,15 @@ pub fn inset_traffic_lights(window: &Window, x: f64, bar_h: f64) {
 }
 
 
+/// Keep a window over other apps' windows, their full-screen spaces
+/// included, or put it back among them.
+pub fn set_floating(window: &Window, on: bool) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior as B};
+    let Some(w) = ns_window(window) else { return };
+    w.setLevel(if on { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+    w.setCollectionBehavior(if on { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default });
+}
+
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
     // With the self-tests' stand-in APIs, visit the page without a browser.

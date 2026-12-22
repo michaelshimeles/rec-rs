@@ -40,11 +40,11 @@ Work from top to bottom. Each part ships as its own PR.
 
 ## 4. One chat window
 
-- [ ] Add a floating chat window that viewers can't see.
-- [ ] Read Twitch chat.
-- [ ] Read YouTube chat, with the user's own Google project at first (10,000 units a day).
-- [ ] Show both in one feed with a platform icon on each message, and reconnect after a drop.
-- [ ] Reply to one platform or both.
+- [x] Add a floating chat window that viewers can't see.
+- [x] Read Twitch chat.
+- [x] Read YouTube chat, with the user's own Google project at first (10,000 units a day).
+- [x] Show both in one feed with a platform icon on each message, and reconnect after a drop.
+- [x] Reply to one platform or both.
 - [ ] Ask Google for more quota before releasing chat to everyone.
 
 ## 5. Easier to run a stream

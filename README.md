@@ -218,6 +218,9 @@ The **main window** contains:
   (public, unlisted or private) and ends it when you stop. If Rec or the Mac crashes, the next Go
   Live goes on in the same broadcast, so its viewers stay. See [Accounts](#accounts).
 
+  **Chat** in the toolbar (⌘J) shows the chats in a window of their own. See
+  [Chat](#chat).
+
   X needs a source: make one in [Live Studio](https://x.com/i/live-studio) and copy its key, and
   its server URL if that differs from the one Rec fills in. (Sources from before November 2026
   have another server.) X shows the stream once you also press Go Live there. It takes H.264 up to
@@ -406,6 +409,27 @@ environment). Otherwise you make your own, once, and paste it in Settings under 
 Rec keeps the registrations and the sign-ins in the Keychain. It renews them as they expire, and
 signing out also cancels them with the platform. Live streaming has to be on for your YouTube
 channel, which can take a day the first time.
+
+### Chat
+
+The chat window has the YouTube and Twitch chats of the accounts you signed in to, in one list. A
+mark shows where each message comes from, with badges for moderators, members and VIPs, amounts
+for Super Chats and cheers, and lines for new members, subs and raids. Messages that a moderator
+removes are struck out. Type a reply and press Return to send it to both, or pick one.
+
+- **Viewers don't see it.** Like every Rec window it is left out of display recordings and
+  streams. That also fits Twitch's rules, which allow combining chats for your own use but not
+  showing the combination on a Twitch stream.
+- It floats over other apps, full-screen ones included, unless you turn **On top** off.
+- **YouTube's daily limit.** Google gives a project 10,000 units a day, and a chat connection
+  costs 5 units about every 10 seconds, which would last about 5.5 hours. Rec reads the chat at
+  once while people write and less often while nobody does, up to 15 s apart. When 60% of the
+  day's units are gone it spreads the rest over the next 6 hours. No message is lost, they only
+  come later.
+- **When a connection drops,** Rec connects again. YouTube's chat goes on from where it was.
+  Twitch doesn't repeat what was said meanwhile, so a line in the list says that some is missing.
+- X and Kick chat aren't there yet. X's needs access to its Livestream API, and Kick only sends
+  its chat to a public web address.
 
 ### Long recordings and streams
 
@@ -611,6 +635,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/compose.rs` | CoreImage scenes and webcam overlay |
 | `src/separate.rs` | Separate screen and camera files: naming, the camera file's size and picture |
 | `src/mixer.rs` | Real-time audio mixer, faders (level, mute, gain ramps) |
+| `src/chat/` | The chats of the signed-in platforms: Twitch EventSub, YouTube's chat stream, the shared list |
 | `src/accounts/` | YouTube and Twitch sign-ins: tokens, stream keys, titles, broadcasts |
 | `src/live/` | Shared live encode (VideoToolbox H.264, AAC/Opus), replay buffer, RTMP/RTMPS and WHIP outputs, Keychain |
 | `src/tcc.rs` | Permissions and responsibility disclaim |
@@ -618,7 +643,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/synth.rs` | Test pattern with flash + beep, the generated test camera, and the time code both draw |
 | `src/scale.rs` | Native-resolution screen scaling (Metal Performance Shaders Lanczos, VideoToolbox fallback) |
 | `testdata/` | Test fixtures: a DJI Osmo Pocket 3's USB configuration descriptor |
-| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
+| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`) and the chat check that uses it (`chatcheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
 | `site/` | Download page: SvelteKit, deployed to Vercel (see [site/README.md](site/README.md)) |
 | `AGENTS.md`, `.agents/skills/` | Agent workflow, checks and skills from [michaelshimeles/skills](https://github.com/michaelshimeles/skills); `.claude/skills/` links to the same skills |
 | `analysis/OBS_ARCHITECTURE.md` | OBS study |

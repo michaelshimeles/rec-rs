@@ -4,6 +4,7 @@ mod awake;
 mod bars;
 mod camera;
 mod capture;
+mod chat;
 mod compose;
 mod disk;
 mod hotkey;
