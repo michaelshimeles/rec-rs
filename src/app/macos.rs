@@ -95,6 +95,12 @@ pub fn inset_traffic_lights(window: &Window, x: f64, bar_h: f64) {
 
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
+    // With the self-tests' stand-in APIs, visit the page without a browser.
+    if std::env::var_os("REC_TEST_API").is_some() {
+        let url = url.to_string();
+        std::thread::spawn(move || crate::accounts::http::send("GET", &url, &[], None).map(drop));
+        return;
+    }
     if let Some(u) = objc2_foundation::NSURL::URLWithString(&crate::util::ns(url)) {
         objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&u);
     }

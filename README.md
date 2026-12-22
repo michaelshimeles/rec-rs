@@ -213,6 +213,11 @@ The **main window** contains:
   streams 1080p H.264 at 6 Mb/s to both. The card shows the shared encode when more than one
   destination is on.
 
+  **Sign in** to YouTube or Twitch and Rec fetches the stream key by itself, and sets the title
+  you type at the top of the card, also while you are live. For YouTube, Rec makes the broadcast
+  (public, unlisted or private) and ends it when you stop. If Rec or the Mac crashes, the next Go
+  Live goes on in the same broadcast, so its viewers stay. See [Accounts](#accounts).
+
   X needs a source: make one in [Live Studio](https://x.com/i/live-studio) and copy its key, and
   its server URL if that differs from the one Rec fills in. (Sources from before November 2026
   have another server.) X shows the stream once you also press Go Live there. It takes H.264 up to
@@ -382,6 +387,25 @@ rec-rs record --no-record --stream rtmp://localhost/live --stream http://localho
   and a WHIP endpoint at once and keeps all three across a window close and a recording.
   `scripts/selftest.sh` runs these checks when `mediamtx` is installed. YouTube, Twitch,
   Kick and X use the same RTMPS path but were not streamed to in testing.
+
+### Accounts
+
+Signing in goes through an app registered with each platform. A build can carry the registrations
+(`REC_TWITCH_CLIENT_ID`, `REC_GOOGLE_CLIENT_ID` and `REC_GOOGLE_CLIENT_SECRET` in its
+environment). Otherwise you make your own, once, and paste it in Settings under Accounts:
+
+- **Twitch.** [Register an app](https://dev.twitch.tv/console/apps/create) with `http://localhost`
+  as its redirect URL and Public as its client type. Rec needs its client ID. It asks to read and
+  send chat, read the stream key and set the title.
+- **YouTube.** In the [Google Cloud console](https://console.cloud.google.com/apis/credentials),
+  make a project, turn on the YouTube Data API v3 and create an OAuth client of the type Desktop
+  app. Rec needs its ID and secret. While the project's status is Testing, add yourself as a test
+  user, and Google ends the sign-in after 7 days. Set the status to In production to keep it. For
+  your own use that needs no review, and Google shows a warning page that you can pass.
+
+Rec keeps the registrations and the sign-ins in the Keychain. It renews them as they expire, and
+signing out also cancels them with the platform. Live streaming has to be on for your YouTube
+channel, which can take a day the first time.
 
 ### Long recordings and streams
 
@@ -587,13 +611,14 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/compose.rs` | CoreImage scenes and webcam overlay |
 | `src/separate.rs` | Separate screen and camera files: naming, the camera file's size and picture |
 | `src/mixer.rs` | Real-time audio mixer, faders (level, mute, gain ramps) |
+| `src/accounts/` | YouTube and Twitch sign-ins: tokens, stream keys, titles, broadcasts |
 | `src/live/` | Shared live encode (VideoToolbox H.264, AAC/Opus), replay buffer, RTMP/RTMPS and WHIP outputs, Keychain |
 | `src/tcc.rs` | Permissions and responsibility disclaim |
 | `src/probe.rs` | AVFoundation verification |
 | `src/synth.rs` | Test pattern with flash + beep, the generated test camera, and the time code both draw |
 | `src/scale.rs` | Native-resolution screen scaling (Metal Performance Shaders Lanczos, VideoToolbox fallback) |
 | `testdata/` | Test fixtures: a DJI Osmo Pocket 3's USB configuration descriptor |
-| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
+| `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
 | `site/` | Download page: SvelteKit, deployed to Vercel (see [site/README.md](site/README.md)) |
 | `AGENTS.md`, `.agents/skills/` | Agent workflow, checks and skills from [michaelshimeles/skills](https://github.com/michaelshimeles/skills); `.claude/skills/` links to the same skills |
 | `analysis/OBS_ARCHITECTURE.md` | OBS study |

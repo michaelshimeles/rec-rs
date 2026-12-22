@@ -33,9 +33,9 @@ Work from top to bottom. Each part ships as its own PR.
 
 ## 3. Sign in to YouTube and Twitch
 
-- [ ] Sign in to each from Rec, with the tokens in the Keychain.
-- [ ] Fetch the stream keys, so nobody has to paste them.
-- [ ] Set the title on both from one box.
+- [x] Sign in to each from Rec, with the tokens in the Keychain.
+- [x] Fetch the stream keys, so nobody has to paste them.
+- [x] Set the title on both from one box.
 - [ ] Do a private test stream to YouTube and a test stream to Twitch.
 
 ## 4. One chat window

@@ -11,6 +11,7 @@ use crate::camera::CamResolution;
 use crate::compose::{self, Corner, Place, Scene, Shape};
 use crate::look;
 use crate::mixer::{MAX_DB, MIN_DB};
+use crate::accounts::{Service, State as Account, youtube::Visibility};
 use crate::settings::CameraLook;
 use crate::settings::{FPS, RESOLUTIONS};
 use crate::settings::{Settings, StreamDest};
@@ -1091,6 +1092,8 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
     // Why Go Live can't start yet.
     let mut blocker: Option<String> = None;
     let mut remove = None;
+    let busy = live || st.going_live;
+    title_field(ui, st, s);
     for (i, d) in s.stream_dests.iter_mut().enumerate() {
         if i > 0 {
             w::divider(ui);
@@ -1121,7 +1124,7 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         }
         on += 1;
         if live {
-            stream_status(ui, st.streams.iter().find(|x| x.url == url));
+            stream_status(ui, st.streams.iter().find(|x| x.dest == *d));
             if x {
                 x_studio(ui, "X shows it once you press Go Live in Live Studio.");
             }
@@ -1139,6 +1142,18 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
         if url.is_empty() {
             blocker.get_or_insert_with(|| "Enter the server's URL".into());
             continue;
+        }
+        // With a signed-in account Rec fetches the key itself.
+        if let Some(service) = Service::of(&d.dest) {
+            if account_row(ui, st, service, !busy) {
+                if service == Service::YouTube {
+                    w::field(ui, "Visible to", 72.0, |ui| {
+                        let opts: Vec<(Visibility, String)> = Visibility::ALL.iter().map(|(v, l)| (*v, l.to_string())).collect();
+                        combo(ui, "visibility", &mut s.youtube_visibility, &opts, !busy);
+                    });
+                }
+                continue;
+            }
         }
         // The key goes to the Keychain (per destination URL), never to settings.
         let whip = url.starts_with("http");
@@ -1189,6 +1204,7 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
     let n = s.stream_urls().len();
     let label = match (live, n) {
         (true, _) => "Stop Streaming".to_string(),
+        _ if st.going_live => "Going live… (click to cancel)".to_string(),
         (false, n) if n > 1 => format!("Go Live on {n} Destinations"),
         _ => "Go Live".to_string(),
     };
@@ -1218,6 +1234,77 @@ fn stream_controls(ui: &mut Ui, st: &mut State, s: &mut Settings) {
             ),
         );
     }
+}
+
+/// The stream's title, when an account can set it. While live, a changed
+/// title is sent with Update.
+fn title_field(ui: &mut Ui, st: &mut State, s: &mut Settings) {
+    let used = |d: &StreamDest| d.enabled && Service::of(&d.dest).is_some_and(|a| st.accounts.signed_in(a));
+    if !s.stream_dests.iter().any(used) {
+        return;
+    }
+    let changed = st.streaming() && s.stream_title.trim() != st.title_sent && !s.stream_title.trim().is_empty();
+    ui.horizontal(|ui| {
+        let bw = if changed { 62.0 } else { 0.0 };
+        let gap = if changed { ui.spacing().item_spacing.x } else { 0.0 };
+        let field = egui::TextEdit::singleline(&mut s.stream_title).id_salt("stream-title").margin(vec2(8.0, 4.0)).hint_text("Stream title").char_limit(140);
+        ui.add_sized(vec2(ui.available_width() - bw - gap, 24.0), field).on_hover_text("The title on YouTube and Twitch (YouTube keeps the first 100 characters)");
+        if changed && ui.add(egui::Button::new("Update").min_size(vec2(bw, 24.0))).clicked() {
+            st.cmds.push(Cmd::UpdateTitle);
+        }
+    });
+    w::divider(ui);
+}
+
+/// A service's sign-in: who is signed in, or how to. True when signed in.
+fn account_row(ui: &mut Ui, st: &mut State, service: Service, enabled: bool) -> bool {
+    let p = theme::pal(ui);
+    let state = st.accounts.state(service);
+    let width = ui.available_width();
+    let line = |ui: &mut Ui, text: String, button: &str, tip: &str| {
+        ui.allocate_ui_with_layout(vec2(width, 24.0), Layout::right_to_left(Align::Center), |ui| {
+            let clicked = ui.add_enabled(enabled, egui::Button::new(button)).on_hover_text(tip).clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(SECONDARY).color(p.secondary)).truncate());
+            });
+            clicked
+        })
+        .inner
+    };
+    let name = service.name();
+    match &state {
+        Account::SignedIn { name } => {
+            if line(ui, format!("Signed in as {name}"), "Sign Out", "Rec forgets this account") {
+                st.accounts.sign_out(service);
+            }
+        }
+        Account::SigningIn { url, code } => {
+            let text = match code {
+                Some(c) => format!("Approve the code {c} in your browser"),
+                None => "Finish signing in in your browser".into(),
+            };
+            if line(ui, text, "Cancel", "") {
+                st.accounts.cancel_sign_in(service);
+            }
+            if ui.link(RichText::new("Open the page again").size(SECONDARY)).clicked() {
+                super::macos::open_url(url);
+            }
+        }
+        Account::SignedOut => {
+            if line(ui, "Fetches your key, sets the title".into(), "Sign In…", &format!("Sign in to {name} in your browser")) {
+                st.accounts.sign_in(service, super::macos::open_url);
+            }
+        }
+        Account::NoClient => {
+            if line(ui, "Sign in to skip the key".into(), "Set Up…", &format!("Rec needs an app registered with {name} first: see Accounts in Settings")) {
+                st.cmds.push(Cmd::ShowSettings);
+            }
+        }
+    }
+    if let Some(e) = st.accounts.error(service) {
+        ui.add(egui::Label::new(RichText::new(e).size(SECONDARY).color(RED)).wrap());
+    }
+    matches!(state, Account::SignedIn { .. })
 }
 
 /// What to do in X's Live Studio, and the way there.
@@ -1253,6 +1340,60 @@ fn stream_status(ui: &mut Ui, stream: Option<&Stream>) {
             ui.add(egui::Label::new(RichText::new(e).size(SECONDARY).color(RED)).wrap());
         }
     }
+}
+
+/// A service in the settings window: its sign-in, and the app registration
+/// it goes through when the build doesn't carry one.
+fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
+    let name = service.name();
+    let idle = !st.streaming() && !st.going_live;
+    ui.label(RichText::new(name).font(theme::semibold(BODY)));
+    if st.accounts.state(service) != Account::NoClient && st.client_edit != Some(service) {
+        account_row(ui, st, service, idle);
+        let link = egui::Link::new(RichText::new("Use another app registration").size(SECONDARY));
+        if ui.add_enabled(idle, link).on_hover_text("Saving another one signs you out").clicked() {
+            st.client_edit = Some(service);
+        }
+        ui.add_space(8.0);
+        return;
+    }
+    let (steps, page) = match service {
+        Service::YouTube => (
+            "In the Google Cloud console, make a project, turn on the YouTube Data API v3, and create an OAuth client of the type Desktop app. Add yourself as a test user. Then paste its ID and secret here.",
+            "https://console.cloud.google.com/apis/credentials",
+        ),
+        Service::Twitch => (
+            "In the Twitch developer console, register an app of the type Public, with http://localhost as its redirect URL. Then paste its client ID here.",
+            "https://dev.twitch.tv/console/apps/create",
+        ),
+    };
+    w::hint(ui, steps);
+    let c = &mut st.client_inputs[service as usize];
+    ui.horizontal(|ui| {
+        let n = if service == Service::YouTube { 2.0 } else { 1.0 };
+        let width = ((ui.available_width() - 160.0) / n - ui.spacing().item_spacing.x).max(80.0);
+        let field = |ui: &mut Ui, text: &mut String, hint: &str, secret: bool| {
+            ui.add_sized(vec2(width, 24.0), egui::TextEdit::singleline(text).hint_text(hint).password(secret).margin(vec2(8.0, 4.0)));
+        };
+        field(ui, &mut c.id, "Client ID", false);
+        if service == Service::YouTube {
+            field(ui, &mut c.secret, "Client secret", true);
+        }
+        let full = !c.id.trim().is_empty() && (service == Service::Twitch || !c.secret.trim().is_empty());
+        let save = ui.add_enabled(full, egui::Button::new("Save")).clicked();
+        if ui.button("Open Console").on_hover_text(page).clicked() {
+            super::macos::open_url(page);
+        }
+        if save {
+            let client = crate::accounts::Client { id: c.id.trim().into(), secret: c.secret.trim().into() };
+            *c = Default::default();
+            st.client_edit = None;
+            if let Err(e) = st.accounts.set_client(service, Some(client)) {
+                st.error = Some(format!("{e:#}"));
+            }
+        }
+    });
+    ui.add_space(8.0);
 }
 
 pub fn settings_window(ui: &mut Ui, st: &mut State) {
@@ -1451,6 +1592,11 @@ fn settings_form(ui: &mut Ui, st: &mut State) {
     );
     if streaming {
         ui.label(RichText::new("Stop streaming to change the live encode.").size(SECONDARY).color(theme::pal(ui).secondary));
+    }
+
+    section(ui, "ACCOUNTS");
+    for service in Service::ALL {
+        account_settings(ui, st, service);
     }
 
     section(ui, "CAMERA");

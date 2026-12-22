@@ -62,6 +62,11 @@ impl StreamDest {
         }
     }
 
+    /// The platform whose limits apply: the service's, whatever its server.
+    pub fn platform(&self) -> crate::live::Platform {
+        crate::live::platform(&if self.is_service() { crate::live::destination_url(&self.dest) } else { self.url() })
+    }
+
     /// The ingest URL.
     pub fn url(&self) -> String {
         match self.server.trim() {
@@ -170,6 +175,12 @@ pub struct Settings {
     /// Every service, then any custom servers. Go Live starts the enabled
     /// ones, all fed by the one live encode.
     pub stream_dests: Vec<StreamDest>,
+    /// The stream's title, for the signed-in accounts.
+    pub stream_title: String,
+    pub youtube_visibility: crate::accounts::youtube::Visibility,
+    /// The YouTube broadcast that is on, to go on with it if Rec quits
+    /// before ending it.
+    pub open_broadcast: Option<String>,
     /// Go Live also starts a recording, and Stop Streaming stops it.
     pub record_streams: bool,
     /// Live encode (replay buffer and streams).
@@ -234,6 +245,9 @@ impl Default for Settings {
             replay_enabled: false,
             replay_secs: 60,
             stream_dests: crate::live::SERVICES.iter().map(|(id, ..)| StreamDest::new(id, *id == "youtube")).collect(),
+            stream_title: String::new(),
+            youtube_visibility: Default::default(),
+            open_broadcast: None,
             record_streams: false,
             live_resolution: "1080p".into(),
             stream_bitrate_kbps: 6000,
@@ -408,6 +422,9 @@ impl Settings {
             split_minutes: d.split_minutes,
             output_dir: d.output_dir.clone(),
             record_streams: d.record_streams,
+            stream_title: d.stream_title.clone(),
+            youtube_visibility: d.youtube_visibility,
+            open_broadcast: d.open_broadcast.clone(),
             replay_enabled: d.replay_enabled,
             replay_secs: d.replay_secs,
             stream_dests: d.stream_dests.clone(),
@@ -445,31 +462,34 @@ impl Settings {
         crate::disk::rate(size, (w as usize, h as usize), self.fps, codec, bitrate, files, self.audio_tracks, sources)
     }
 
-    /// Ingest URLs of the enabled destinations (services expanded), without
-    /// blanks or repeats.
-    pub fn stream_urls(&self) -> Vec<String> {
-        let mut urls: Vec<String> = vec![];
+    /// The enabled destinations, without blanks or repeated servers.
+    pub fn stream_targets(&self) -> Vec<StreamDest> {
+        let mut out: Vec<StreamDest> = vec![];
         for d in self.stream_dests.iter().filter(|d| d.enabled) {
-            let url = d.url();
-            if !url.is_empty() && !urls.contains(&url) {
-                urls.push(url);
+            if !d.url().is_empty() && !out.iter().any(|o| o.url() == d.url()) {
+                out.push(d.clone());
             }
         }
-        urls
+        out
+    }
+
+    /// Their ingest URLs.
+    pub fn stream_urls(&self) -> Vec<String> {
+        self.stream_targets().iter().map(StreamDest::url).collect()
     }
 
     /// The live encode these settings describe (sizes above the capture
     /// are clamped to it by the encoder): the limits, codec and recommended
     /// bitrate that suit every enabled destination, unless set by hand.
     pub fn live_config(&self) -> crate::live::LiveConfig {
-        use crate::live::{platform, shared_preset};
+        use crate::live::shared_preset;
         let height = match self.live_resolution.as_str() {
             "720p" => 720,
             "1440p" => 1440,
             "4k" => 2160,
             _ => 1080,
         };
-        let platforms: Vec<_> = self.stream_urls().iter().map(|u| platform(u)).collect();
+        let platforms: Vec<_> = self.stream_targets().iter().map(StreamDest::platform).collect();
         let (kbps, height, hevc) = shared_preset(&platforms, height, self.fps.min(60), &self.stream_codec);
         let bitrate = if self.stream_bitrate_auto { kbps } else { self.stream_bitrate_kbps.clamp(500, 80_000) };
         crate::live::LiveConfig {

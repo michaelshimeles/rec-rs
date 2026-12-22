@@ -9,6 +9,7 @@
 
 mod alerts;
 mod dock;
+mod golive;
 mod install;
 mod macos;
 mod menubar;
@@ -47,6 +48,8 @@ pub enum Cmd {
     OpenFolder,
     SaveReplay,
     ToggleStream,
+    /// Send the new title to everything that is live.
+    UpdateTitle,
     /// Start Sparkle, queued at launch so it doesn't hold up the first frame.
     StartUpdater,
     CheckForUpdates,
@@ -142,8 +145,13 @@ pub struct Device {
 pub struct Stream {
     /// Output ID in the live hub.
     pub id: u64,
+    pub dest: crate::settings::StreamDest,
     pub url: String,
     pub status: Option<crate::live::OutputStatus>,
+    /// It has been live at least once.
+    pub was_live: bool,
+    /// The YouTube broadcast Rec made for it.
+    pub broadcast: Option<crate::accounts::youtube::Broadcast>,
 }
 
 /// Everything the UI shows and edits.
@@ -205,6 +213,16 @@ pub struct State {
     replay_saves: Vec<std::thread::JoinHandle<Result<PathBuf>>>,
     /// One per destination enabled at Go Live; empty when not streaming.
     pub streams: Vec<Stream>,
+    /// Go Live is getting the destinations ready.
+    pub going_live: bool,
+    /// The title the live platforms show.
+    pub title_sent: String,
+    /// The YouTube and Twitch sign-ins.
+    pub accounts: crate::accounts::Accounts,
+    /// App registrations being typed in the settings.
+    pub client_inputs: [crate::accounts::Client; 2],
+    /// The service whose app registration is being replaced.
+    pub client_edit: Option<crate::accounts::Service>,
     /// Stream keys being typed, by destination URL; moved to the Keychain
     /// on save and cleared.
     pub key_inputs: std::collections::HashMap<String, String>,
@@ -399,6 +417,7 @@ struct App {
     outages: alerts::Outages,
     disk_at: Option<Instant>,
     shot: Option<shot::Shot>,
+    preparing: Option<golive::Preparing>,
 }
 
 /// Longest wait between attempts to start a capture that failed.
@@ -491,6 +510,11 @@ impl App {
             replay_hotkey: None,
             replay_saves: vec![],
             streams: vec![],
+            going_live: false,
+            title_sent: String::new(),
+            accounts: crate::accounts::Accounts::new(wake),
+            client_inputs: Default::default(),
+            client_edit: None,
             key_inputs: Default::default(),
             key_saved: Default::default(),
             notice: None,
@@ -534,6 +558,7 @@ impl App {
             outages: Default::default(),
             disk_at: None,
             shot: shot::Shot::from_env(),
+            preparing: None,
         }
     }
 
@@ -822,7 +847,7 @@ impl App {
         }
         for s in &self.st.streams {
             let Some(st) = &s.status else { continue };
-            let name = crate::live::destination_name(&s.url);
+            let name = s.dest.name();
             match self.outages.update(&s.url, st.live, OUTAGE_GRACE, now) {
                 Some(alerts::News::Down) => {
                     let why = st.error.clone().unwrap_or_else(|| st.state.clone());
@@ -874,6 +899,7 @@ impl App {
             let statuses = self.st.live.statuses();
             for s in &mut self.st.streams {
                 s.status = statuses.iter().find(|(i, _)| *i == s.id).map(|(_, st)| st.clone());
+                s.was_live |= s.status.as_ref().is_some_and(|st| st.live);
             }
         }
     }
@@ -899,22 +925,64 @@ impl App {
     fn toggle_stream(&mut self) {
         if self.st.streaming() {
             for s in std::mem::take(&mut self.st.streams) {
-                self.st.live.remove_output(s.id);
+                self.end_stream(s);
             }
             if std::mem::take(&mut self.recording_the_stream) && self.st.recording.is_some() {
                 self.stop_recording();
             }
             return;
         }
-        let urls = self.st.settings.stream_urls();
-        if urls.is_empty() {
+        if let Some(p) = self.preparing.take() {
+            p.cancel();
+            self.st.going_live = false;
+            return;
+        }
+        let s = &self.st.settings;
+        let dests = s.stream_targets();
+        if dests.is_empty() {
             self.st.error = Some("Could not go live: turn on a destination in Stream first".into());
             return;
         }
-        let start = |url: &str| crate::live::resolve_destination(url).and_then(|(u, key)| crate::live::start_output(&u, &key));
-        match self.st.live.add_outputs(&urls, start) {
-            Ok(added) => {
-                self.st.streams = added.into_iter().map(|(id, url)| Stream { id, url, status: None }).collect();
+        self.st.title_sent = s.stream_title.trim().into();
+        let req = golive::Request {
+            dests,
+            title: self.st.title_sent.clone(),
+            visibility: s.youtube_visibility,
+            open_broadcast: s.open_broadcast.clone(),
+        };
+        self.preparing = Some(golive::Preparing::start(req, self.st.accounts.clone()));
+        self.st.going_live = true;
+    }
+
+    /// Stop one stream, and end its YouTube broadcast.
+    fn end_stream(&mut self, s: Stream) {
+        self.st.live.remove_output(s.id);
+        if let Some(b) = s.broadcast {
+            golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
+        }
+    }
+
+    /// Start streaming once the destinations are ready.
+    fn finish_going_live(&mut self) {
+        let Some(r) = self.preparing.as_ref().and_then(|p| p.poll()) else { return };
+        self.preparing = None;
+        self.st.going_live = false;
+        let ready = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.st.error = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        match self.st.live.add_outputs(&ready, |r| r.dest.name(), |r| crate::live::start_output(&r.url, &r.key)) {
+            Ok(ids) => {
+                self.st.streams = std::iter::zip(ids, ready)
+                    .map(|(id, r)| Stream { id, dest: r.dest, url: r.url, status: None, was_live: false, broadcast: r.broadcast })
+                    .collect();
+                if let Some(b) = self.st.streams.iter().find_map(|s| s.broadcast.as_ref()) {
+                    self.st.settings.open_broadcast = Some(b.id.clone());
+                    let _ = self.st.settings.save();
+                }
                 self.clear_error();
                 alerts::authorize();
                 if self.st.settings.record_streams && self.st.recording.is_none() && !self.st.finishing {
@@ -925,6 +993,31 @@ impl App {
             }
             Err(e) => self.st.error = Some(format!("{e:#}")),
         }
+    }
+
+    /// What background work has to say.
+    fn take_notes(&mut self) {
+        for n in golive::notes() {
+            match n {
+                golive::Note::Error(e) => self.st.error = Some(e),
+                golive::Note::Notice(t) => self.st.notice = Some((t, Instant::now())),
+                golive::Note::BroadcastOver(id) => {
+                    if self.st.settings.open_broadcast.as_deref() == Some(id.as_str()) {
+                        self.st.settings.open_broadcast = None;
+                        let _ = self.st.settings.save();
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_title(&mut self) {
+        let title = self.st.settings.stream_title.trim().to_string();
+        let on = |s: crate::accounts::Service| self.st.streams.iter().find(|x| x.dest.dest == s.id()).filter(|_| self.st.accounts.signed_in(s));
+        let twitch = on(crate::accounts::Service::Twitch).is_some();
+        let youtube = on(crate::accounts::Service::YouTube).and_then(|s| s.broadcast.as_ref()).map(|b| b.id.clone());
+        golive::set_title(&self.st.accounts, title.clone(), twitch, youtube);
+        self.st.title_sent = title;
     }
 
     /// The person acted on the error, or started something new.
@@ -1105,6 +1198,18 @@ impl App {
             let _ = s.finish();
         }
         self.st.live.stop_all();
+        // End the broadcast now; it doesn't end by itself. If YouTube takes
+        // too long, the next Go Live goes on in it.
+        for s in std::mem::take(&mut self.st.streams) {
+            if let Some(b) = s.broadcast {
+                let h = golive::end_broadcast(&self.st.accounts, b.id, s.was_live);
+                let end = Instant::now() + Duration::from_secs(5);
+                while !h.is_finished() && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        self.take_notes();
         for h in self.st.replay_saves.drain(..) {
             let _ = h.join();
         }
@@ -1126,6 +1231,7 @@ impl App {
             Cmd::OpenFolder => macos::open_folder(&self.st.settings.output_dir),
             Cmd::SaveReplay => self.save_replay(),
             Cmd::ToggleStream => self.toggle_stream(),
+            Cmd::UpdateTitle => self.update_title(),
             // Sparkle can't update a copy that needs moving: offer the move instead.
             Cmd::StartUpdater if install::needs_move() => {}
             Cmd::StartUpdater => updater::start(),
@@ -1185,6 +1291,8 @@ impl App {
             push(Cmd::SaveReplay);
         }
         self.sync_live();
+        self.finish_going_live();
+        self.take_notes();
         let cmds: Vec<Cmd> = std::mem::take(&mut *QUEUE.lock().unwrap());
         let ui_cmds = std::mem::take(&mut self.st.cmds);
         for c in cmds.into_iter().chain(ui_cmds) {
@@ -1217,7 +1325,7 @@ impl App {
             // They want nothing of the screen to go out.
             self.halted = true;
             for s in std::mem::take(&mut self.st.streams) {
-                self.st.live.remove_output(s.id);
+                self.end_stream(s);
             }
         }
         if failed {
@@ -1657,7 +1765,7 @@ impl SelfTest {
                         let Some(st) = &s.status else { continue };
                         println!(
                             "selftest: stream {} live={} state={} bitrate={:.1}Mb/s dropped={} reconnects={}",
-                            crate::live::destination_name(&s.url),
+                            s.dest.name(),
                             st.live,
                             st.state,
                             st.bitrate / 1e6,
@@ -1723,6 +1831,49 @@ impl SelfTest {
                 }
                 4 if t > 21.0 && !app.st.finishing && app.st.recording.is_none() => {
                     println!("selftest: saved={:?} error={:?}", app.st.last_file, app.st.error);
+                    push(Cmd::Quit);
+                    self.step = 5;
+                }
+                _ => {}
+            }
+            return;
+        }
+        // REC_GUI_SELFTEST=accounts (with scripts/fakeapis.py as
+        // REC_TEST_API): sign in to YouTube and Twitch, go live on both with
+        // a title, change it, stop, and go live again.
+        if std::env::var("REC_GUI_SELFTEST").as_deref() == Ok("accounts") {
+            use crate::accounts::{Client, Service};
+            let both = Service::ALL.iter().all(|s| app.st.accounts.signed_in(*s));
+            let live = app.st.streams.iter().filter(|s| s.status.as_ref().is_some_and(|s| s.live)).count();
+            match self.step {
+                0 if t > 1.0 => {
+                    for s in Service::ALL {
+                        app.st.accounts.set_client(s, Some(Client { id: "test-app".into(), secret: "test-secret".into() })).unwrap();
+                        app.st.accounts.sign_in(s, macos::open_url);
+                    }
+                    self.step = 1;
+                }
+                1 if both || t > 12.0 => {
+                    for s in Service::ALL {
+                        println!("selftest: {} {:?} error={:?}", s.name(), app.st.accounts.state(s), app.st.accounts.error(s));
+                    }
+                    push(Cmd::ToggleStream);
+                    self.step = 2;
+                }
+                2 if live == 2 || t > 25.0 => {
+                    println!("selftest: live on {live} of {} error={:?}", app.st.streams.len(), app.st.error);
+                    println!("selftest: broadcast={:?}", app.st.settings.open_broadcast);
+                    app.st.settings.stream_title = "Second title".into();
+                    push(Cmd::UpdateTitle);
+                    self.step = 3;
+                    self.t0 = Some(Instant::now());
+                }
+                3 if t > 8.0 => {
+                    push(Cmd::ToggleStream);
+                    self.step = 4;
+                }
+                4 if t > 10.0 && (app.st.settings.open_broadcast.is_none() || t > 30.0) => {
+                    println!("selftest: stopped streams={} broadcast={:?} error={:?}", app.st.streams.len(), app.st.settings.open_broadcast, app.st.error);
                     push(Cmd::Quit);
                     self.step = 5;
                 }

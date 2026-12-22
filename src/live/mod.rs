@@ -506,19 +506,19 @@ impl Live {
         id
     }
 
-    /// Start and add an output for every URL, all or nothing: when one can't
-    /// start, the ones added before it are removed again and the error names
-    /// it. Returns each output's ID with its URL.
-    pub fn add_outputs(&self, urls: &[String], start: impl Fn(&str) -> Result<Box<dyn Output>>) -> Result<Vec<(u64, String)>> {
+    /// Start and add an output for every target, all or nothing: when one
+    /// can't start, the ones added before it are removed again and the error
+    /// has its `name`. Returns the outputs' IDs.
+    pub fn add_outputs<T>(&self, targets: &[T], name: impl Fn(&T) -> String, start: impl Fn(&T) -> Result<Box<dyn Output>>) -> Result<Vec<u64>> {
         let mut added = vec![];
-        for url in urls {
-            match start(url) {
-                Ok(o) => added.push((self.add_output(o), url.clone())),
+        for t in targets {
+            match start(t) {
+                Ok(o) => added.push(self.add_output(o)),
                 Err(e) => {
-                    for (id, _) in added {
+                    for id in added {
                         self.remove_output(id);
                     }
-                    return Err(e.context(format!("Could not go live on {}", destination_name(url))));
+                    return Err(e.context(format!("Could not go live on {}", name(t))));
                 }
             }
         }
@@ -856,15 +856,15 @@ mod tests {
             Ok(Box::new(Probe(url.to_string(), stopped.clone())))
         };
         let urls = ["rtmp://a/live".to_string(), destination_url("youtube"), "rtmp://c/live".to_string()];
-        let e = live.add_outputs(&urls, start).unwrap_err();
+        let name = |u: &String| destination_name(u);
+        let e = live.add_outputs(&urls, name, |u| start(u)).unwrap_err();
         assert_eq!(format!("{e:#}"), "Could not go live on YouTube: no stream key");
         assert_eq!(*tried.lock().unwrap(), ["rtmp://a/live", "rtmps://a.rtmps.youtube.com:443/live2"]);
         assert_eq!(*stopped.lock().unwrap(), ["rtmp://a/live"]);
         assert!(live.statuses().is_empty() && !live.active());
 
         let urls = ["rtmp://a/live".to_string(), "https://b/whip".to_string()];
-        let added = live.add_outputs(&urls, start).unwrap();
-        assert_eq!(added.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(), urls);
+        assert_eq!(live.add_outputs(&urls, name, |u| start(u)).unwrap().len(), 2);
         assert_eq!(live.statuses().into_iter().map(|(_, s)| s.name).collect::<Vec<_>>(), urls);
         assert!(live.active() && stopped.lock().unwrap().len() == 1);
         live.stop_all();
