@@ -9,17 +9,19 @@
 
 	const REST = { x: 402, y: 330 };
 	/** The middle of each control, with YouTube and Twitch both on. */
-	const COPY = { x: 344, y: 124 };
-	const TWITCH = { x: 339, y: 132 };
+	const COPY = { x: 344, y: 110 };
+	const TWITCH = { x: 339, y: 162 };
 	const FIELDS = [
-		{ x: 190, y: 93 },
-		{ x: 190, y: 164 }
+		{ x: 190, y: 123 },
+		{ x: 190, y: 224 }
 	];
 	const SAVES = [
-		{ x: 328, y: 93 },
-		{ x: 328, y: 164 }
+		{ x: 328, y: 123 },
+		{ x: 328, y: 224 }
 	];
-	const GO = { x: 250, y: 279 };
+	const GO = { x: 250, y: 277 };
+	/** The last two clips scroll the sidebar to its end, where Go Live stays put as the rows above it change. */
+	const END = 364;
 
 	const COPIED = 1300;
 	const TWITCH_ON = 1300;
@@ -75,13 +77,15 @@
 			// The last clip picks up a stream that has been running for a while.
 			const since = step === 4 ? ms + 754_000 : ms - CONNECTED[i];
 			if (since < 0) return { kind: 'starting' as const };
-			const rate = (6.2 + 0.12 * Math.sin(Math.floor(ms / 500) * 2.1 + i)).toFixed(1);
-			return { kind: 'live' as const, text: `${clock(since)}  ${rate} Mb/s  0 dropped` };
+			const rate = ([9.2, 6.2][i] + 0.12 * Math.sin(Math.floor(ms / 500) * 2.1 + i)).toFixed(1);
+			return { kind: 'live' as const, text: `${clock(since)}  ${rate} Mb/s` };
 		}
 		if (step > 2 || (step === 2 && ms >= SAVE[i])) return { kind: 'saved' as const };
 		return { kind: 'key' as const, filled: step === 2 && ms >= PASTE[i] + 200 };
 	}
 	let rows = $derived([row(0), row(1)]);
+	const QUALITY = ['YouTube: up to 1080p HEVC 9 Mb/s.', 'Twitch: up to 1080p H.264 6 Mb/s.', 'Your upload needs about 19 Mb/s.'];
+	let quality = $derived(twitch > 0.5 ? QUALITY.join(' ') : 'Up to 1080p HEVC 9 Mb/s. Your upload needs about 12 Mb/s.');
 	let shown = $derived(still ? 1 : envelope(ms, 0, 180, clip.length - 180, clip.length));
 </script>
 
@@ -91,6 +95,12 @@
 
 {#snippet status(i: number)}
 	{@const r = rows[i]}
+	{#if !live}
+		<div class="line">
+			<span class="small">Sign in to skip the key</span>
+			<span class="push button">Set Up…</span>
+		</div>
+	{/if}
 	<div class="line">
 		{#if r.kind === 'live'}
 			<span class="dot">●</span><span class="small live">{r.text}</span>
@@ -127,10 +137,12 @@
 					<dd>Settings › Stream</dd>
 					<dt>Kick</dt>
 					<dd>Channel › Stream URL &amp; Key</dd>
+					<dt>X</dt>
+					<dd>Live Studio › your source</dd>
 				</dl>
 			</div>
 		{:else}
-			<div class="sidebar app">
+			<div class={['sidebar app', { end: step > 2 }]} style:bottom={step > 2 ? `${372 - END}px` : null}>
 				<div class="header">
 					<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
 						<path d="M7 6.2v.1M4.8 4.2a3 3 0 0 0 0 4.2M9.2 4.2a3 3 0 0 1 0 4.2M3.1 2.6a5.3 5.3 0 0 0 0 7.6M10.9 2.6a5.3 5.3 0 0 1 0 7.6" />
@@ -142,20 +154,20 @@
 					{@render status(0)}
 					<i class="divider"></i>
 					<div class="row"><span>Twitch</span>{@render switcher(twitch)}</div>
-					<div class="grow" style:height="{30 * twitch}px" style:opacity={twitch}>{@render status(1)}</div>
+					<div class="grow" style:height="{(live ? 30 : 60) * twitch}px" style:opacity={twitch}>{@render status(1)}</div>
 					<i class="divider"></i>
 					<div class="row"><span>Kick</span>{@render switcher(0)}</div>
 					<i class="divider"></i>
+					<div class="row"><span>X</span>{@render switcher(0)}</div>
+					<i class="divider"></i>
 					<span class={['button add', { off: live }]}>+ Add Server</span>
+					<i class="divider"></i>
+					<div class="row"><span>Record when I go live</span><span class={['switch', { locked: live }]}><i style:left="2px"></i></span></div>
 					<i class="divider"></i>
 					<span class={['go', { ready, live, pressed: (step === 3 && down(PRESS)) || (step === 4 && down(STOP)) }]}>
 						{button}
 					</span>
-					{#if twitch > 0.5}
-						<span class="small">
-							One encode feeds them all: up to 1080p H.264 at 6.0 Mb/s, within every destination's limits.
-						</span>
-					{/if}
+					<span class="small quality">{quality}</span>
 				</div>
 			</div>
 		{/if}
@@ -192,15 +204,18 @@
 		font: 13px/16px var(--sans);
 	}
 
-	/* It runs past the bottom edge, like the rest of the sidebar would. */
+	/* The view shows the sidebar's top or, once it has scrolled, its end. */
 	.sidebar {
 		top: 7px;
-		height: 400px;
-		padding: 10px 16px 0;
+		padding: 10px 16px 16px;
+	}
+
+	.sidebar.end {
+		top: auto;
 	}
 
 	.site {
-		top: 68px;
+		top: 54px;
 		padding: 20px;
 	}
 
@@ -281,8 +296,17 @@
 
 	/* 24 px of line and the group's 6 px gap, so the rows below close up when it shrinks. */
 	.grow {
+		display: flex;
+		flex-direction: column;
+		flex-shrink: 0;
+		gap: 6px;
 		margin-bottom: -6px;
 		overflow: hidden;
+	}
+
+	/* Room for three lines, so the button above holds still in every font. */
+	.quality {
+		height: 42px;
 	}
 
 	.divider {
