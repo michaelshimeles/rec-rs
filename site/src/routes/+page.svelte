@@ -82,7 +82,7 @@
 		},
 		{
 			title: 'Replay and go live',
-			body: 'Keep the last 15 to 300 seconds in memory and save them with ⇧⌘S. Stream to YouTube, Twitch, Kick, X or any RTMP or WHIP server, with or without recording.',
+			body: 'Keep the last 15 to 300 seconds in memory and save them with ⇧⌘S. Stream to YouTube, Twitch, Kick, X and any RTMP or WHIP server at once, with or without recording.',
 			Visual: LiveCard
 		},
 		{
@@ -97,9 +97,38 @@
 		}
 	];
 
+	const extras = [
+		{
+			title: 'Hide from recording',
+			body: 'Leave out apps or windows, such as a script you read from. They stay on your screen, but not in the video.'
+		},
+		{
+			title: 'Separate files',
+			body: 'Save the screen and the camera as two files in sync, so you can edit them apart.'
+		},
+		{
+			title: 'Long recordings',
+			body: 'Split a long recording into parts, from every 30 minutes to every 4 hours, with no gap between them.'
+		},
+		{
+			title: 'Camera picture',
+			body: 'Set the white balance, exposure, contrast and sharpness. Rec remembers them for each camera.'
+		},
+		{
+			title: 'Starting soon, Be right back',
+			body: 'Cover your screen with a card and mute your mic while you get ready or take a break.'
+		},
+		{
+			title: 'One chat window',
+			body: "See YouTube, Twitch and X chat together. Viewers don't see it. You have to sign in, which takes some setup."
+		}
+	];
+
 	const shortcuts = [
 		{ keys: ['⇧', '⌘', 'R'], label: 'Start or stop recording' },
 		{ keys: ['⇧', '⌘', 'S'], label: 'Save the replay buffer' },
+		{ keys: ['⇧', '⌘', 'B'], label: 'Be right back, on or off' },
+		{ keys: ['⌘', 'J'], label: 'Show the chat window' },
 		{ keys: ['⌘', ','], label: 'Settings' },
 		{ keys: ['⌘', '0'], label: 'Show the Rec window' },
 		{ keys: ['⌘', 'W'], label: 'Close the window' },
@@ -109,8 +138,10 @@
 	const commands = [
 		{ command: 'rec-rs record --cam -r 4k', label: 'Screen and webcam at 4K' },
 		{ command: 'rec-rs record --window Slides', label: 'One window, found by its title' },
+		{ command: 'rec-rs record --cam --separate', label: 'Screen and camera as two files' },
+		{ command: 'rec-rs record --stream youtube', label: 'Record and stream, with your saved key' },
 		{ command: 'rec-rs pause', label: 'Pause, with no gap in the file' },
-		{ command: 'rec-rs stop', label: 'Finish and print the file' },
+		{ command: 'rec-rs stop', label: 'Finish, and show where the file is' },
 		{ command: 'rec-rs save-replay', label: 'Save the replay buffer' },
 		{ command: 'rec-rs devices', label: 'List displays, windows, cameras and mics' }
 	];
@@ -246,6 +277,21 @@
 				{/each}
 			</div>
 		</section>
+
+		<section class="section split" aria-labelledby="extras-title">
+			<div class="intro" {@attach reveal}>
+				<h2 id="extras-title">When you need more</h2>
+				<p>These stay off until you turn them on.</p>
+			</div>
+			<ul class="extras" {@attach reveal}>
+				{#each extras as extra (extra.title)}
+					<li>
+						<h3>{extra.title}</h3>
+						<p>{extra.body}</p>
+					</li>
+				{/each}
+			</ul>
+		</section>
 	</div>
 
 	<section id="tutorial" class="section" aria-labelledby="tutorial-title">
@@ -262,7 +308,10 @@
 	<section id="shortcuts" class="section split" aria-labelledby="shortcuts-title">
 		<div class="intro" {@attach reveal}>
 			<h2 id="shortcuts-title">Shortcuts</h2>
-			<p>⇧⌘R works in every app while Rec runs, and so does ⇧⌘S while the replay buffer is on.</p>
+			<p>
+				⇧⌘R works in every app while Rec runs. So does ⇧⌘S while the replay buffer is on, and ⇧⌘B while
+				you stream.
+			</p>
 		</div>
 		<ul class="shortcuts" {@attach reveal}>
 			{#each shortcuts as shortcut (shortcut.label)}
@@ -282,7 +331,7 @@
 		<div class="intro" {@attach reveal}>
 			<h2 id="cli-title">Command line</h2>
 			<p>
-				Every control works from a shell too, with the rec-rs tool inside Rec.app. To run it by name, add
+				You can record and stream from a shell too, with the rec-rs tool inside Rec.app. To run it by name, add
 				/Applications/Rec.app/Contents/MacOS to your PATH.
 			</p>
 		</div>
@@ -589,7 +638,8 @@
 		letter-spacing: -0.01em;
 	}
 
-	.caption p {
+	.caption p,
+	.extras p {
 		margin: 6px 0 0;
 		color: var(--muted);
 		font-size: 14px;
@@ -656,6 +706,12 @@
 		margin: 0;
 		padding: 0;
 		list-style: none;
+	}
+
+	.extras {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 28px 32px;
 	}
 
 	.shortcuts {
@@ -863,6 +919,7 @@
 			padding-inline: 16px;
 		}
 
+		.extras,
 		.shortcuts {
 			grid-template-columns: minmax(0, 1fr);
 		}

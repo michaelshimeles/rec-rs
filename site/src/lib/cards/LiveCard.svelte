@@ -10,7 +10,17 @@
 	const clock = loop(8000, 3500);
 	let t = $derived(clock.t);
 	let saved = $derived(t >= SAVE + 60 && t < SAVE + NOTICE);
-	let bitrate = $derived((6 + Math.sin(Math.floor(t / 500) * 2.1) * 0.12).toFixed(1));
+	/** Each platform gets its own quality. */
+	const RATES = [
+		{ name: 'YouTube', rate: 9.2 },
+		{ name: 'Twitch', rate: 6.2 }
+	];
+	let streams = $derived(
+		RATES.map(({ name, rate }, i) => ({
+			name,
+			rate: (rate + Math.sin(Math.floor(t / 500) * 2.1 + i) * 0.12).toFixed(1)
+		}))
+	);
 </script>
 
 <div class="card-visual app" {@attach clock.observe}>
@@ -51,15 +61,15 @@
 					STREAM
 				</div>
 				<div class="group">
-					<div class="combo off">
-						<span>Custom (RTMP or WHIP URL)</span>
-						<svg width="8" height="10" viewBox="0 0 8 10" aria-hidden="true"><path d="M1 3.4 4 1.2l3 2.2M1 6.6l3 2.2 3-2.2" /></svg>
-					</div>
-					<div class="field off">rtmps://live.example.com/app</div>
-					<div class="row"><span>Stream key</span><span class="small">In Keychain</span></div>
-					<i class="divider"></i>
-					<span class="stop">Stop Stream</span>
-					<span class="small live">{format(42_000 + t)}&nbsp;&nbsp;{bitrate} Mb/s&nbsp;&nbsp;0 dropped</span>
+					{#each streams as stream (stream.name)}
+						<div class="row"><span>{stream.name}</span><span class="switch"><i></i></span></div>
+						<div class="status">
+							<span class="dot">●</span>
+							<span class="small live">{format(42_000 + t)}&nbsp;&nbsp;{stream.rate} Mb/s</span>
+						</div>
+						<i class="divider"></i>
+					{/each}
+					<span class="stop">Stop Streaming</span>
 				</div>
 			</section>
 		</div>
@@ -265,36 +275,16 @@
 		white-space: nowrap;
 	}
 
-	.combo,
-	.field {
+	.status {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 6px;
+		gap: 4px;
 		height: 24px;
-		padding: 0 8px;
-		border-radius: 6px;
-		background: var(--control);
-		box-shadow: inset 0 0 0 1px var(--control-edge);
-		white-space: nowrap;
 	}
 
-	.combo span {
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.combo svg {
-		stroke: var(--chevrons);
-	}
-
-	.field {
-		overflow: hidden;
-		font-size: 12px;
-	}
-
-	.off {
-		opacity: 0.45;
+	.dot {
+		color: var(--rec);
+		font-size: 11px;
 	}
 
 	.stop {
