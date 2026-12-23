@@ -25,8 +25,8 @@
 			{ label: 'Save Replay', key: '⇧⌘S' },
 			{ label: 'Go Live' }
 		],
-		[{ label: 'Show Rec Window' }, { label: 'Settings…', key: '⌘,' }],
-		[{ label: 'Reveal Last Recording' }, { label: 'Open Recordings Folder' }],
+		[{ label: 'Show Rec Window' }, { label: 'Show Chat' }, { label: 'Settings…', key: '⌘,' }],
+		[{ label: 'Reveal Last Recording' }, { label: 'Open Recordings Folder' }, { label: 'Check for Updates…' }],
 		[
 			{ label: 'Global hotkey: ⇧⌘R', off: true },
 			{ label: 'Quit Rec', key: '⌘Q' }
@@ -208,7 +208,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		height: 20px;
+		height: 19px;
 		padding: 0 9px;
 		border-radius: 5px;
 	}

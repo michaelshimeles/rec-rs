@@ -24,7 +24,7 @@ outside the synced checkout.
   `scripts/release-macos.sh` builds. Every GitHub release must include an asset with exactly
   that name.
 - The version, URLs, title, description and author live in `src/lib/site.ts`. Update
-  `VERSION` with each release. If the site gets another domain, update `SITE_URL` (the
+  `VERSION` and `DOWNLOAD_SIZE` with each release. If the site gets another domain, update `SITE_URL` (the
   canonical, Open Graph and JSON-LD tags use it) and the domain in `static/robots.txt` and
   `static/sitemap.xml`.
 - `src/lib/assets/og.jpg` is the 1200x630 share image. The page imports it, so its URL has a

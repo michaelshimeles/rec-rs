@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { random } from '#lib/ease.js';
 	import { loop } from '#lib/motion.svelte.js';
+	import { DOWNLOAD_SIZE } from '#lib/site.js';
 	import Fit from './Fit.svelte';
 
 	/** Sparkline y positions: a low, steady load with an occasional blip, scrolling left. Decorative only. */
@@ -45,7 +46,7 @@
 			{/each}
 		</div>
 		<div class="chips">
-			<span>22 MB app</span>
+			<span>{DOWNLOAD_SIZE} download</span>
 			<span>108,000 of 108,000 frames</span>
 			<span>Crash-safe files</span>
 		</div>

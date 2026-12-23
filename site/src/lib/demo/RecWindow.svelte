@@ -121,6 +121,7 @@
 			<span class="pill quiet">PREVIEW</span>
 		{/if}
 		<span class="spacer"></span>
+		<span class="button">Chat</span>
 		<span class="button">Settings…</span>
 	</div>
 
