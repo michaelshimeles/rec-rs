@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::accounts::{Accounts, Service, http::Refused, twitch, x, youtube};
+use crate::accounts::{Accounts, Service, http::Refused, kick, twitch, x, youtube};
 use crate::settings::StreamDest;
 
 /// A destination with everything its output needs.
@@ -86,6 +86,7 @@ fn one(d: &StreamDest, req: &Request, a: &Accounts) -> Result<Ready> {
     let ready = |url: String, key: String, broadcast| Ready { dest: d.clone(), url, key, broadcast, x_source: None };
     Ok(match Service::of(&d.dest).filter(|s| a.signed_in(*s)) {
         Some(Service::Twitch) => ready(d.url(), twitch::go_live(a, &req.title)?, None),
+        Some(Service::Kick) => ready(d.url(), kick::go_live(a, &req.title)?, None),
         Some(Service::YouTube) => {
             let b = youtube::go_live(a, &req.title, req.visibility, req.open_broadcast.as_deref())?;
             // A server set by hand wins (self-tests).
@@ -201,12 +202,15 @@ pub fn end_x(a: &Accounts, id: String) {
 }
 
 /// Change the title of everything that is live.
-pub fn set_title(a: &Accounts, title: String, twitch: bool, youtube: Option<String>, x_broadcast: Option<String>) {
+pub fn set_title(a: &Accounts, title: String, twitch: bool, kick: bool, youtube: Option<String>, x_broadcast: Option<String>) {
     let a = a.clone();
     std::thread::spawn(move || {
         let r = (|| -> Result<()> {
             if twitch {
                 twitch::set_title(&a, &title)?;
+            }
+            if kick {
+                kick::set_title(&a, &title)?;
             }
             if let Some(id) = youtube {
                 youtube::set_title(&a, &id, &title)?;

@@ -1,0 +1,21 @@
+{
+	"name": "rec-relay",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"check": "tsc --noEmit",
+		"test": "node --test",
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20261217.1",
+		"esbuild": "^0.28.2",
+		"miniflare": "^4.20260730.0",
+		"typescript": "^7.1.2",
+		"wrangler": "^4.177.0"
+	}
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""A stand-in for the YouTube, Google, Twitch and X APIs that Rec uses, for
-self-tests without accounts. Start Rec with REC_TEST_API=http://127.0.0.1:PORT.
+"""A stand-in for the YouTube, Google, Twitch, Kick and X APIs that Rec uses, and
+for the relay that Kick's chat comes through (`relay/`), for self-tests without
+accounts. Start Rec with REC_TEST_API=http://127.0.0.1:PORT.
 
 It keeps to the rules that matter: PKCE is checked, access tokens expire,
 Twitch's refresh tokens work once, a YouTube broadcast goes live only after
@@ -8,16 +9,18 @@ its video would have, YouTube's chat stream ends every few seconds and goes
 on from the page token, and Twitch's chat needs a subscription within 10 s.
 
 Every call is a line of JSON in LOG. Drive it with POST /control:
-  {"chat": "twitch"|"youtube"|"x", "user": "ann", "text": "hi", "id": "m1"}
+  {"chat": "twitch"|"youtube"|"kick"|"x", "user": "ann", "text": "hi", "id": "m1"}
   {"delete": "twitch"|"youtube"|"x", "id": "m1"}
-  {"drop": true}          close Twitch's and X's chat connections
+  {"ban": "ann"}          Kick bans her
+  {"kick": TYPE, "event": {}}  any other event of Kick's
+  {"drop": true}          close Twitch's, Kick's and X's chat connections
   {"reconnect": true}     ask Twitch's chat client to move to a new connection
   {"expire": true}        every access token stops working
   {"revoke": "twitch"|"youtube"}  the refresh token stops working too
 
 Usage: fakeapis.py PORT LOG
 """
-import base64, hashlib, json, queue, struct, sys, threading, time
+import base64, hashlib, json, queue, struct, sys, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -26,7 +29,8 @@ lock = threading.RLock()
 log = open(LOG, "a", buffering=1)
 S = {
     "n": 0, "polls": 0, "challenge": {}, "expires_in": 3600,
-    "access": {"twitch": None, "youtube": None, "x": None}, "refresh": {"twitch": None, "youtube": None, "x": None},
+    "access": {"twitch": None, "youtube": None, "kick": None, "x": None}, "refresh": {"twitch": None, "youtube": None, "kick": None, "x": None},
+    "kick_subs": [], "relay": [],
     "x_sources": {}, "x_broadcasts": {}, "x_subs": [], "x_lines": [], "x_open": 0,
     "title": {"twitch": "old title"}, "streams": [], "broadcasts": {}, "yt_chat": [], "sockets": [], "deleted": [],
 }
@@ -92,6 +96,41 @@ class Socket:
             idle = time.time()
 
 
+class Listener(Socket):
+    """The relay's end: Kick's events as they come, and an answer to pings."""
+
+    def pings(self):
+        r = self.h.rfile
+        while self.open and len(head := r.read(2)) == 2:
+            mask, data = r.read(4), r.read(head[1] & 127)
+            if bytes(c ^ mask[i % 4] for i, c in enumerate(data)) == b"ping":
+                self.out.put("pong")
+
+    def run(self):
+        threading.Thread(target=self.pings, daemon=True).start()
+        while self.open:
+            try:
+                self.frame(1, self.out.get(timeout=0.2).encode())
+            except queue.Empty:
+                pass
+
+
+def kick_user(name):
+    return {"is_anonymous": False, "user_id": 99 if name == "TestKick" else zlib.crc32(name.encode()), "username": name}
+
+
+def kick_event(kind, event):
+    """Kick sends what was asked for to the relay, which passes it on."""
+    if any(s["event"] == kind for s in S["kick_subs"]):
+        for s in S["relay"]:
+            s.out.put(json.dumps({"type": kind, "id": fresh("event"), "body": {"broadcaster": kick_user("TestKick"), **event}}))
+
+
+def kick_chat(user, text, mid, color="", badges=()):
+    kick_event("chat.message.sent", {"message_id": mid, "content": text, "sender": {
+        **kick_user(user), "identity": {"username_color": color, "badges": [{"text": b, "type": b} for b in badges]}}})
+
+
 def notify(kind, event):
     for s in list(S["sockets"]):
         if s.open and kind in s.subs:
@@ -125,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         if name != "control":
             log.write(json.dumps({"t": round(time.time(), 2), "method": self.command, "path": name, "query": q, "body": body}) + "\n")
         for prefix, f in (("control", self.control), ("twitch-ws", self.websocket), ("twitch-id/", self.twitch_id),
-                          ("twitch-api/", self.twitch), ("google-", self.google), ("youtube/", self.youtube), ("x-auth", self.x_auth), ("x-api/", self.x)):
+                          ("twitch-api/", self.twitch), ("kick-id/", self.kick_id), ("kick-api/", self.kick), ("relay/listen", self.relay), ("google-", self.google), ("youtube/", self.youtube), ("x-auth", self.x_auth), ("x-api/", self.x)):
             if name.startswith(prefix):
                 return f(name[len(prefix):] if prefix.endswith("/") else name, q, body)
         self.answer(404, {"message": "no such path"})
@@ -151,6 +190,12 @@ class Handler(BaseHTTPRequestHandler):
                                                "publishedAt": "2026-12-21T00:00:00Z", **b.get("extra", {})},
                     "authorDetails": {"channelId": b["user"], "displayName": b["user"], "isChatOwner": "owner" in b.get("badges", []),
                                       "isChatModerator": "moderator" in b.get("badges", []), "isChatSponsor": "member" in b.get("badges", [])}})
+            elif b.get("chat") == "kick":
+                kick_chat(b["user"], b["text"], b["id"], b.get("color", ""), b.get("badges", []))
+            elif b.get("ban"):
+                kick_event("moderation.banned", {"banned_user": kick_user(b["ban"])})
+            elif b.get("kick"):
+                kick_event(b["kick"], b["event"])
             elif b.get("chat") == "x":
                 S["x_lines"].append({"event_type": "broadcast.chat", "filter": {"user_id": "77"}, "tag": "rec", "payload": {
                     "broadcast_id": "x-live-1", "message_id": b["id"], "message": b["text"], "is_subscriber": "member" in b.get("badges", []),
@@ -163,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
                 S["yt_chat"].append({"id": fresh("del"), "snippet": {"type": "messageDeletedEvent", "messageDeletedDetails": {"deletedMessageId": b["id"]}}})
             elif b.get("drop"):
                 S["x_open"] += 1
-                for s in S["sockets"]:
+                for s in S["sockets"] + S["relay"]:
                     s.open = False
                     try:
                         s.h.connection.shutdown(2)
@@ -174,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                     if s.open:
                         s.message("session_reconnect", s.session(status="reconnecting", reconnect_url=f"ws://127.0.0.1:{PORT}/twitch-ws?moved={s.id}"))
             elif b.get("expire"):
-                S["access"] = {"twitch": "expired", "youtube": "expired", "x": "expired"}
+                S["access"] = {k: "expired" for k in S["access"]}
             elif b.get("revoke"):
                 S["access"][b["revoke"]] = S["refresh"][b["revoke"]] = "revoked"
         self.answer(200, {})
@@ -228,23 +273,90 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(400, {"status": 400, "message": "session does not exist"})
         self.answer(404, {"status": 404, "message": "not found"})
 
-    def websocket(self, _, q, b):
+    def upgrade(self):
         accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101)
         for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)):
             self.send_header(k, v)
         self.end_headers()
+        self.close_connection = True
+
+    def websocket(self, _, q, b):
+        self.upgrade()
         s = Socket(self)
         old = next((x for x in S["sockets"] if x.id == q.get("moved")), None)
         if old:
             s.subs = list(old.subs)
         S["sockets"].append(s)
-        self.close_connection = True
         try:
             s.run()
         except OSError:
             pass
         s.open = False
+
+    # ---- Kick
+
+    def kick_id(self, name, q, b):
+        if name == "authorize":
+            # Kick wants the redirect to the letter, and turns 127.0.0.1 into localhost.
+            if q.get("code_challenge_method") != "S256" or q.get("redirect_uri") != "http://localhost:43118/callback" or "events:subscribe" not in q["scope"]:
+                return self.answer(400, {"error": "Invalid request"})
+            S["challenge"]["kick-code"] = (q["code_challenge"], q["redirect_uri"])
+            return self.answer(302, None, [("Location", q["redirect_uri"] + "?" + urlencode({"code": "kick-code", "state": q["state"]}))])
+        if name == "revoke":
+            ok = self.headers.get("Authorization") == "Basic " + base64.b64encode(b"test-app:test-secret").decode() and b.get("token")
+            return self.answer(200) if ok else self.answer(400, {"error": "invalid_client"})
+        if b.get("client_secret") != "test-secret":
+            return self.answer(401, {"error": "invalid_client"})
+        if b.get("grant_type") == "refresh_token":
+            if b.get("refresh_token") != S["refresh"]["kick"]:
+                return self.answer(400, {"error": "invalid_grant"})
+            return self.answer(200, tokens("kick"))
+        want, redirect = S["challenge"].pop(b.get("code"), (None, None))
+        got = base64.urlsafe_b64encode(hashlib.sha256(b.get("code_verifier", "").encode()).digest()).decode().rstrip("=")
+        if want != got or redirect != b.get("redirect_uri"):
+            return self.answer(400, {"error": "invalid_grant"})
+        self.answer(200, tokens("kick"))
+
+    def kick(self, name, q, b):
+        if not self.authorized("kick"):
+            return self.answer(401, {"data": {}, "message": "Unauthorized"})
+        if name == "users":
+            return self.answer(200, {"data": [{"user_id": 99, "name": "TestKick", "email": ""}], "message": "OK"})
+        if name == "channels" and self.command == "PATCH":
+            S["title"]["kick"] = b["stream_title"]
+            return self.answer(204)
+        if name == "channels":
+            stream = {"is_live": True, "viewer_count": 5, "key": "kick-key-1", "url": "rtmps://x.global-contribute.live-video.net"}
+            return self.answer(200, {"data": [{"broadcaster_user_id": 99, "slug": "testkick", "stream_title": S["title"].get("kick", ""), "stream": stream}], "message": "OK"})
+        if name == "events/subscriptions" and self.command == "GET":
+            return self.answer(200, {"data": S["kick_subs"], "message": "OK"})
+        if name == "events/subscriptions":
+            if b.get("method") != "webhook":
+                return self.answer(400, {"data": {}, "message": "Invalid request"})
+            new = [{"id": fresh("sub"), "event": e["name"], "version": e["version"], "broadcaster_user_id": 99, "method": "webhook"} for e in b["events"]]
+            S["kick_subs"] += new
+            return self.answer(200, {"data": [{"name": s["event"], "version": s["version"], "subscription_id": s["id"]} for s in new], "message": "OK"})
+        if name == "chat":
+            if b.get("type") != "user" or b.get("broadcaster_user_id") != 99 or not 1 <= len(b.get("content", "")) <= 500:
+                return self.answer(400, {"data": {}, "message": "Invalid request"})
+            mid = fresh("kick-sent")
+            kick_chat("TestKick", b["content"], mid, "#53FC18", ["broadcaster"])
+            return self.answer(200, {"data": {"is_sent": True, "message_id": mid}, "message": "OK"})
+        self.answer(404, {"data": {}, "message": "Not found"})
+
+    def relay(self, _, q, b):
+        if len(self.headers.get("Authorization") or "") != len("Bearer ") + 43:
+            return self.answer(401)
+        self.upgrade()
+        s = Listener(self)
+        S["relay"].append(s)
+        try:
+            s.run()
+        except OSError:
+            pass
+        s.open = False
+        S["relay"].remove(s)
 
     # ---- Google and YouTube
 

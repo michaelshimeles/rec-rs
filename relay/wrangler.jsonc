@@ -1,0 +1,10 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rec-relay",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	"durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+	// What people write in chat has no place in logs.
+	"observability": { "enabled": false }
+}
