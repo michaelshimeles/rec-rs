@@ -15,12 +15,21 @@
 		status
 	} from './script.js';
 
-	let { t }: { t: number } = $props();
+	/** The tutorial's clips turn the captions off, and `mic` lets one drag the mic's fader while `t` holds. */
+	let {
+		t,
+		captions = true,
+		mic
+	}: {
+		t: number;
+		captions?: boolean;
+		mic?: { t: number; gain: number; cursor: { x: number; y: number } };
+	} = $props();
 
 	let phase = $derived(status(t));
 	let time = $derived(clock(recorded(t)));
 
-	let cursor = $derived(cursorAt(t));
+	let cursor = $derived(mic?.cursor ?? cursorAt(t));
 	let hand = $derived(t >= 7850 && t < T.drop + 300);
 	let clicking = $derived(CLICKS.some((c) => t >= c - 60 && t < c + 120));
 
@@ -72,7 +81,7 @@
 	</div>
 
 	<div class="window" style:left="{WINDOW.x}px" style:top="{WINDOW.y}px" style:width="{WINDOW.w}px" style:height="{WINDOW.h}px">
-		<RecWindow {t} />
+		<RecWindow {t} {mic} />
 	</div>
 
 	{#if keys && keysShown > 0}
@@ -102,7 +111,7 @@
 
 	<Cursor x={cursor.x} y={cursor.y} kind={hand ? (t >= T.grab && t < T.drop ? 'grabbing' : 'grab') : 'arrow'} pressed={clicking} />
 
-	{#if caption && captionShown > 0}
+	{#if captions && caption && captionShown > 0}
 		<div class="caption" style:opacity={captionShown} style:transform="translateY({(1 - captionShown) * 6}px)">
 			{#each caption.words as w, i (i)}
 				<span style:opacity={0.32 + 0.68 * span(t, w.at - 60, w.at + 140)}>{w.text}</span>

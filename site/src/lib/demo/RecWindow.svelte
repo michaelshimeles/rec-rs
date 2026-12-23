@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { clamp, easeInOut, easeOut, easeOutBack, envelope, lerp, span } from '#lib/ease.js';
+	import { easeInOut, easeOut, easeOutBack, envelope, lerp, span } from '#lib/ease.js';
+	import Mixer from '#lib/rec/Mixer.svelte';
 	import Person from '#lib/rec/Person.svelte';
 	import ShapeIcon, { SHAPES } from '#lib/rec/ShapeIcon.svelte';
 	import Slide from '#lib/rec/Slide.svelte';
@@ -20,7 +21,8 @@
 		status
 	} from './script.js';
 
-	let { t }: { t: number } = $props();
+	/** `mic` runs the meters on their own clock and sets the mic's fader, for a clip that holds `t` still. */
+	let { t, mic: held }: { t: number; mic?: { t: number; gain: number } } = $props();
 
 	const down = (at: number) => t >= at && t < at + 150;
 
@@ -66,22 +68,18 @@
 	let corner = $derived(t < T.grab ? 3 : t < T.drop ? -1 : 4);
 	let showCam = $derived(t >= T.cam[0] && phase !== 'saving');
 
-	// Meters move while a recording runs, from levels that repeat on every play.
-	const db = (x: number) => clamp((x + 60) / 60);
+	// The meters move whenever Rec is capturing, from levels that repeat on every play.
 	const system = (ms: number) => -16 + 5 * Math.sin(ms / 230) + 3 * Math.sin(ms / 71 + 1);
 	const mic = (ms: number) => -28 + 12 * Math.max(0, Math.sin(ms / 380)) + 2 * Math.sin(ms / 53);
-	const peak = (f: (ms: number) => number) => Math.max(f(t), f(t - 200), f(t - 400), f(t - 600)) + 1;
-	let meters = $derived(
-		live
-			? [
-					{ name: 'System', level: system(t), peak: peak(system) },
-					{ name: 'Mic', level: mic(t), peak: peak(mic) }
-				]
-			: [
-					{ name: 'System', level: -90, peak: -90 },
-					{ name: 'Mic', level: -90, peak: -90 }
-				]
-	);
+	const channel = (name: string, f: (ms: number) => number, at: number, gain: number) => {
+		if (phase === 'saving') return { name, level: -90, peak: -90, gain };
+		const peak = Math.max(f(at), f(at - 200), f(at - 400), f(at - 600)) + 1;
+		return { name, level: f(at) + gain, peak: peak + gain, gain };
+	};
+	let channels = $derived([
+		channel('System', system, held?.t ?? t, 0),
+		channel('Mic', mic, held?.t ?? t, held?.gain ?? 0)
+	]);
 </script>
 
 {#snippet chevrons()}
@@ -285,26 +283,7 @@
 			{phase === 'paused' ? 'Resume' : 'Pause'}
 		</span>
 		<span class={['clock', phase]}>{live ? time : '00:00'}</span>
-		<div class="meters">
-			{#each meters as m (m.name)}
-				<div class="meter">
-					<span class="meter-name">{m.name}</span>
-					<span class="meter-bar">
-						<i class="green" style:width="{Math.min(db(m.level), db(-18)) * 100}%"></i>
-						{#if m.level > -18}
-							<i class="yellow" style:left="{db(-18) * 100}%" style:width="{(Math.min(db(m.level), db(-6)) - db(-18)) * 100}%"></i>
-						{/if}
-						{#if m.level > -6}
-							<i class="red" style:left="{db(-6) * 100}%" style:width="{(db(m.level) - db(-6)) * 100}%"></i>
-						{/if}
-						{#if m.peak > -60}
-							<b style:left="{db(m.peak) * 100}%"></b>
-						{/if}
-					</span>
-					<span class="meter-db">{m.level <= -89 ? '-∞' : Math.round(m.level)}</span>
-				</div>
-			{/each}
-		</div>
+		<div class="mixer"><Mixer {channels} /></div>
 		<span class="spacer"></span>
 		{#if hasLast}
 			<span class={['button', { pressed: down(T.file[0]) }]}>Reveal Last</span>
@@ -684,7 +663,6 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 6px;
-		flex: 1;
 		min-width: 0;
 		height: 24px;
 		padding: 0 8px;
@@ -711,6 +689,10 @@
 	.pair {
 		display: flex;
 		gap: 6px;
+	}
+
+	.pair .combo {
+		flex: 1;
 	}
 
 	.button.square {
@@ -961,68 +943,8 @@
 		color: var(--secondary);
 	}
 
-	.meters {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
+	.mixer {
 		margin-left: 8px;
-		color: var(--secondary);
-		font-size: 11px;
-		line-height: 14px;
-	}
-
-	.meter {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-	}
-
-	.meter-name {
-		width: 44px;
-		text-align: center;
-	}
-
-	.meter-bar {
-		position: relative;
-		width: 220px;
-		height: 8px;
-		overflow: hidden;
-		border-radius: 3px;
-		background: var(--control);
-	}
-
-	:global(:root[data-theme='light']) .meter-bar {
-		background: #e3e3e6;
-	}
-
-	.meter-bar i {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		left: 0;
-		border-radius: 2px;
-		background: #34c759;
-	}
-
-	.meter-bar .yellow {
-		background: #fc0;
-	}
-
-	.meter-bar .red {
-		background: var(--rec);
-	}
-
-	.meter-bar b {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		width: 2px;
-		margin-left: -1px;
-		background: var(--text);
-	}
-
-	.meter-db {
-		width: 20px;
 	}
 
 	.popup {

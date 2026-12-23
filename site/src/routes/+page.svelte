@@ -14,6 +14,10 @@
 	import DownloadCount from '#lib/DownloadCount.svelte';
 	import { reveal } from '#lib/motion.svelte.js';
 	import { theme } from '#lib/theme.svelte.js';
+	import Guide from '#lib/tutorial/Guide.svelte';
+	import RecordClip from '#lib/tutorial/RecordClip.svelte';
+	import StreamClip from '#lib/tutorial/StreamClip.svelte';
+	import { RECORD, STREAM } from '#lib/tutorial/guides.js';
 	import {
 		ARCH,
 		AUTHOR,
@@ -177,6 +181,7 @@
 		</a>
 		<div class="links">
 			<a class="link" href="#features">Features</a>
+			<a class="link" href="#tutorial">Tutorial</a>
 			<a class="link" href="#shortcuts">Shortcuts</a>
 			<a class="link" href="#install">Install</a>
 			<a class="link" href={REPO_URL}>GitHub</a>
@@ -242,6 +247,17 @@
 			</div>
 		</section>
 	</div>
+
+	<section id="tutorial" class="section" aria-labelledby="tutorial-title">
+		<div class="lead" {@attach reveal}>
+			<h2 id="tutorial-title">Tutorial</h2>
+			<p>Pick a step to see it. If you don't have Rec yet, <a href="#install">install it</a> first.</p>
+		</div>
+		<div class="guides">
+			<Guide title="Record your first video" steps={RECORD} Clip={RecordClip} />
+			<Guide title="Go live" steps={STREAM} Clip={StreamClip} />
+		</div>
+	</section>
 
 	<section id="shortcuts" class="section split" aria-labelledby="shortcuts-title">
 		<div class="intro" {@attach reveal}>
@@ -578,6 +594,35 @@
 		color: var(--muted);
 		font-size: 14px;
 		line-height: 22px;
+	}
+
+	.lead {
+		margin-bottom: 32px;
+	}
+
+	.lead h2 {
+		margin-bottom: 10px;
+	}
+
+	.lead p {
+		margin: 0;
+		color: var(--muted);
+		font-size: 14px;
+		line-height: 22px;
+	}
+
+	.lead a {
+		text-underline-offset: 2px;
+	}
+
+	.lead a:hover {
+		color: var(--fg);
+	}
+
+	.guides {
+		display: flex;
+		flex-direction: column;
+		gap: 56px;
 	}
 
 	.split {
