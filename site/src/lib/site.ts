@@ -1,6 +1,6 @@
 export const SITE_URL = 'https://rec.rasmic.xyz';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 /** The size of the release's Rec.dmg. */
 export const DOWNLOAD_SIZE = '21 MB';
 export const ARCH = 'Apple Silicon and Intel';
