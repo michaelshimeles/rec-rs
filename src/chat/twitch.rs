@@ -6,13 +6,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message as Frame, WebSocket};
+use tungstenite::Message as Frame;
 
-use super::{Backoff, Badge, Kind, Message, Nudge, Sink, Status, hex};
+use super::{Backoff, Badge, Kind, Message, Nudge, Sink, Socket, Status, hex, wait_at_most};
 use crate::accounts::{Accounts, Service, http, twitch::api};
-
-type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
 const ME: Service = Service::Twitch;
 
@@ -97,12 +94,7 @@ fn connection(a: &Accounts, sink: &Sink, stop: &AtomicBool, seen: &mut bool) -> 
 /// may last).
 fn open(url: &str) -> Result<(Socket, String, Duration)> {
     let (mut ws, _) = tungstenite::connect(url).context("can't reach Twitch chat")?;
-    let tcp = match ws.get_ref() {
-        MaybeTlsStream::Plain(s) => s,
-        MaybeTlsStream::NativeTls(s) => s.get_ref(),
-        _ => bail!("unknown connection"),
-    };
-    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    wait_at_most(&ws, Duration::from_secs(10))?;
     let welcome = loop {
         match ws.read().context("Twitch chat didn't answer")? {
             Frame::Text(t) => break serde_json::from_str::<Value>(&t)?,
@@ -110,13 +102,8 @@ fn open(url: &str) -> Result<(Socket, String, Duration)> {
             _ => {}
         }
     };
-    let tcp = match ws.get_ref() {
-        MaybeTlsStream::Plain(s) => s,
-        MaybeTlsStream::NativeTls(s) => s.get_ref(),
-        _ => bail!("unknown connection"),
-    };
     // Short, to notice a stop soon.
-    tcp.set_read_timeout(Some(Duration::from_millis(500)))?;
+    wait_at_most(&ws, Duration::from_millis(500))?;
     let s = &welcome["payload"]["session"];
     let id = s["id"].as_str().context("Twitch sent no session")?.to_string();
     Ok((ws, id, Duration::from_secs(s["keepalive_timeout_seconds"].as_u64().unwrap_or(10) + 10)))

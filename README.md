@@ -221,7 +221,7 @@ The **main window** contains:
   While you are live you can turn a destination on or off without touching the others. With a
   signed-in account the card also shows how many people are watching.
 
-  **Sign in** to YouTube, Twitch or X and Rec fetches the stream key by itself, and sets the title
+  **Sign in** to YouTube, Twitch, Kick or X and Rec fetches the stream key by itself, and sets the title
   you type at the top of the card, also while you are live. For YouTube, Rec makes the broadcast
   (public, unlisted or private) and ends it when you stop. If Rec or the Mac crashes, the next Go
   Live goes on in the same broadcast, so its viewers stay. See [Accounts](#accounts).
@@ -419,8 +419,12 @@ environment). Otherwise you make your own, once, and paste it in Settings under 
 - **X.** In the [X developer console](https://console.x.com), make an app of the type Native App
   with read and write permission and `http://127.0.0.1:43117/callback` as its callback URL. Rec
   needs its client ID, and its bearer token if you want X chat. X charges the app's owner for API
-  use, and it may have to approve the app for its Livestream API first. Streaming with a key from
-  Live Studio needs none of this.
+  use, though not for chat messages, and it may have to approve the app for its Livestream API first.
+  Streaming with a key from Live Studio needs none of this.
+- **Kick.** In your [Kick settings](https://kick.com/settings/developer) under Developer, which wants
+  two-factor authentication on, make an app with `http://localhost:43118/callback` as its redirect
+  URL. Turn on webhooks and paste the address that **Copy Webhook URL** in Rec's settings gives you.
+  Rec needs the app's client ID and secret.
 
 Rec keeps the registrations and the sign-ins in the Keychain. It renews them as they expire, and
 signing out also cancels them with the platform. Live streaming has to be on for your YouTube
@@ -428,9 +432,9 @@ channel, which can take a day the first time.
 
 ### Chat
 
-The chat window has the YouTube, Twitch and X chats of the accounts you signed in to, in one list. A
+The chat window has the YouTube, Twitch, Kick and X chats of the accounts you signed in to, in one list. A
 mark shows where each message comes from, with badges for moderators, members and VIPs, amounts
-for Super Chats and cheers, and lines for new members, subs and raids. Messages that a moderator
+for Super Chats, cheers and Kicks, and lines for new members, subs and raids. Messages that a moderator
 removes are struck out. Type a reply and press Return to send it to all of them, or pick one.
 
 - **Viewers don't see it.** Like every Rec window it is left out of display recordings and
@@ -443,9 +447,11 @@ removes are struck out. Type a reply and press Return to send it to all of them,
   day's units are gone it spreads the rest over the next 6 hours. No message is lost, they only
   come later.
 - **When a connection drops,** Rec connects again. YouTube's chat goes on from where it was.
-  Twitch and X don't repeat what was said meanwhile, so a line in the list says so.
-- Kick chat isn't there. Kick only sends its chat to a public web address, so it would take a
-  server.
+  Twitch, Kick and X don't repeat what was said meanwhile, so a line in the list says so.
+- **Kick's chat comes through a relay.** Kick only sends chat to a public web address, so a small
+  server passes it on to your Mac. It checks that each message is from Kick and stores none. See
+  [relay/README.md](relay/README.md). Kick reports people who are banned or timed out, but not single
+  messages that a moderator removes, so those stay in the list.
 - **Tested against stand-ins.** The sign-ins and chats follow each platform's documentation and
   are tested against `scripts/fakeapis.py`, not against real accounts yet.
 
@@ -658,8 +664,8 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/compose.rs` | CoreImage scenes and webcam overlay |
 | `src/separate.rs` | Separate screen and camera files: naming, the camera file's size and picture |
 | `src/mixer.rs` | Real-time audio mixer, faders (level, mute, gain ramps) |
-| `src/chat/` | The chats of the signed-in platforms: Twitch EventSub, YouTube's chat stream, X's activity stream, the shared list |
-| `src/accounts/` | YouTube, Twitch and X sign-ins: tokens, stream keys, titles, broadcasts |
+| `src/chat/` | The chats of the signed-in platforms: Twitch EventSub, YouTube's chat stream, Kick's events through the relay, X's activity stream, the shared list |
+| `src/accounts/` | YouTube, Twitch, Kick and X sign-ins: tokens, stream keys, titles, broadcasts |
 | `src/live/` | Shared live encode (VideoToolbox H.264, AAC/Opus), replay buffer, RTMP/RTMPS and WHIP outputs, Keychain |
 | `src/tcc.rs` | Permissions and responsibility disclaim |
 | `src/probe.rs` | AVFoundation verification |
@@ -667,6 +673,7 @@ the same time. Edit them apart later: move, resize or cut the camera in an edito
 | `src/scale.rs` | Native-resolution screen scaling (Metal Performance Shaders Lanczos, VideoToolbox fallback) |
 | `testdata/` | Test fixtures: a DJI Osmo Pocket 3's USB configuration descriptor |
 | `scripts/` | Build, self-test, soak, hours-long runs with failures (`longrun.sh`), split checks (`partscheck.py`), a stand-in for the platforms' APIs (`fakeapis.py`) and the chat check that uses it (`chatcheck.py`), a whole stream checked from the servers' side (`golivecheck.py`), sync checks (`synccheck.py` with ffmpeg, `avsync.swift` with AVFoundation), level checks (`levelcheck.py`) and quality metrics (`quality.sh`, `encquality.sh`, `testcard.swift`) |
+| `relay/` | Passes Kick's chat on to Rec: a Cloudflare Worker (see [relay/README.md](relay/README.md)) |
 | `site/` | Download page: SvelteKit, deployed to Vercel (see [site/README.md](site/README.md)) |
 | `AGENTS.md`, `.agents/skills/` | Agent workflow, checks and skills from [michaelshimeles/skills](https://github.com/michaelshimeles/skills); `.claude/skills/` links to the same skills |
 | `analysis/OBS_ARCHITECTURE.md` | OBS study |

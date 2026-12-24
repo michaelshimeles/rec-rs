@@ -1172,7 +1172,7 @@ impl App {
 
     /// Ask the signed-in platforms how many people watch, twice a minute.
     fn sync_viewers(&mut self) {
-        use crate::accounts::{Service, twitch, x, youtube};
+        use crate::accounts::{Service, kick, twitch, x, youtube};
         if !self.st.streaming() {
             self.viewers_at = None;
             return;
@@ -1197,6 +1197,7 @@ impl App {
             std::thread::spawn(move || {
                 let n = match (service, broadcast) {
                     (Service::Twitch, _) => twitch::viewers(&a),
+                    (Service::Kick, _) => kick::viewers(&a),
                     (Service::YouTube, Some(b)) => youtube::viewers(&a, &b),
                     (Service::X, Some(b)) => x::viewers(&a, &b),
                     _ => return,
@@ -1483,9 +1484,10 @@ impl App {
         let title = self.st.settings.stream_title.trim().to_string();
         let on = |s: crate::accounts::Service| self.st.streams.iter().find(|x| x.dest.dest == s.id()).filter(|_| self.st.accounts.signed_in(s));
         let twitch = on(crate::accounts::Service::Twitch).is_some();
+        let kick = on(crate::accounts::Service::Kick).is_some();
         let youtube = on(crate::accounts::Service::YouTube).and_then(|s| s.broadcast.as_ref()).map(|b| b.id.clone());
         let x = self.st.streams.iter().find_map(|s| s.x_broadcast.clone());
-        golive::set_title(&self.st.accounts, title.clone(), twitch, youtube, x);
+        golive::set_title(&self.st.accounts, title.clone(), twitch, kick, youtube, x);
         self.st.title_sent = title;
     }
 

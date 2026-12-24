@@ -16,12 +16,13 @@ fn brand(s: Service) -> Color32 {
     match s {
         Service::YouTube => Color32::from_rgb(0xff, 0x00, 0x33),
         Service::Twitch => Color32::from_rgb(0x91, 0x46, 0xff),
+        Service::Kick => Color32::from_rgb(0x53, 0xfc, 0x18),
         Service::X => Color32::from_rgb(0x0f, 0x14, 0x19),
     }
 }
 
 /// A small mark for the platform a message came from: a play triangle for
-/// YouTube, a speech bubble for Twitch, a cross for X.
+/// YouTube, a speech bubble for Twitch, a K for Kick, a cross for X.
 fn mark(ui: &Ui, at: Pos2, size: f32, s: Service, faded: bool) {
     let fade = |c: Color32| if faded { c.gamma_multiply(0.45) } else { c };
     let p = ui.painter();
@@ -40,6 +41,14 @@ fn mark(ui: &Ui, at: Pos2, size: f32, s: Service, faded: bool) {
                 let bar = Rect::from_min_size(r.min + vec2(size * x, size * 0.28), vec2(size * 0.11, size * 0.32));
                 p.rect_filled(bar, CornerRadius::ZERO, fade(Color32::WHITE));
             }
+        }
+        Service::Kick => {
+            p.rect_filled(r, CornerRadius::same((size * 0.22) as u8), fade(brand(s)));
+            let q = r.shrink2(vec2(size * 0.3, size * 0.24));
+            let line = Stroke::new(size * 0.14, fade(Color32::BLACK));
+            p.line_segment([q.left_top(), q.left_bottom()], line);
+            p.line_segment([q.left_center(), q.right_top()], line);
+            p.line_segment([q.left_center(), q.right_bottom()], line);
         }
         Service::X => {
             p.rect(r, CornerRadius::same((size * 0.22) as u8), fade(brand(s)), Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Inside);
@@ -151,9 +160,10 @@ pub fn window(ui: &mut Ui, st: &mut State) {
         .frame(egui::Frame::NONE.fill(p.window).inner_margin(Margin::symmetric(12, 10)))
         .show(ui, |ui| reply(ui, st, &mut s, error));
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin { left: 12, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
-        for service in Service::ALL {
-            connection(ui, st, service, &status[service as usize]);
+        for service in Service::ALL.into_iter().filter(|s| st.accounts.signed_in(*s)) {
+            connection(ui, service, &status[service as usize]);
         }
+        sign_ins(ui, st);
         let size = s.chat_size;
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = (size * 0.42).round();
@@ -181,17 +191,11 @@ pub fn window(ui: &mut Ui, st: &mut State) {
     }
 }
 
-/// A line about a platform whose chat isn't running.
-fn connection(ui: &mut Ui, st: &mut State, service: Service, status: &Status) {
+/// A line about a signed-in platform whose chat isn't running.
+fn connection(ui: &mut Ui, service: Service, status: &Status) {
     let p = theme::pal(ui);
-    let signed_in = st.accounts.signed_in(service);
-    // Only YouTube and Twitch are worth a line to everyone.
-    if service == Service::X && !signed_in {
-        return;
-    }
     let (text, color) = match status {
         Status::On => return,
-        _ if !signed_in => (format!("Not signed in to {}", service.name()), p.secondary),
         Status::Off | Status::Connecting => (format!("Connecting to {}…", service.name()), p.secondary),
         Status::Setup(what) => (what.clone(), p.secondary),
         Status::NoStream => (format!("{} chat starts when you go live", service.name()), p.secondary),
@@ -200,21 +204,37 @@ fn connection(ui: &mut Ui, st: &mut State, service: Service, status: &Status) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
         mark(ui, r.min + vec2(0.0, 1.0), 14.0, service, true);
-        let room = if signed_in { 0.0 } else { 74.0 };
-        ui.scope(|ui| {
-            ui.set_max_width(ui.available_width() - room);
-            ui.add(egui::Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
-        });
-        if !signed_in {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Sign In…").clicked() {
-                    if st.accounts.state(service) == crate::accounts::State::NoClient {
-                        st.cmds.push(super::Cmd::ShowSettings);
-                    } else {
-                        st.accounts.sign_in(service, super::macos::open_url);
-                    }
+        ui.add(egui::Label::new(RichText::new(text).size(SECONDARY).color(color)).wrap());
+    });
+    ui.add_space(2.0);
+}
+
+/// One row with a button for each platform that isn't signed in.
+fn sign_ins(ui: &mut Ui, st: &mut State) {
+    use crate::accounts::State as Account;
+    let p = theme::pal(ui);
+    let missing: Vec<Service> = Service::ALL.into_iter().filter(|s| !st.accounts.signed_in(*s)).collect();
+    if missing.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Sign in to see").size(SECONDARY).color(p.secondary));
+        for service in missing {
+            let state = st.accounts.state(service);
+            let waiting = matches!(state, Account::SigningIn { .. });
+            let tip = match state {
+                Account::SigningIn { .. } => "Finish signing in in your browser",
+                Account::NoClient => "Needs an app registered with it first: see Accounts in Settings",
+                _ => "Sign in in your browser",
+            };
+            let button = egui::Button::new(RichText::new(service.name()).size(SECONDARY));
+            if ui.add_enabled(!waiting, button).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                if state == Account::NoClient {
+                    st.cmds.push(super::Cmd::ShowSettings);
+                } else {
+                    st.accounts.sign_in(service, super::macos::open_url);
                 }
-            });
+            }
         }
     });
     ui.add_space(2.0);
@@ -237,12 +257,7 @@ fn reply(ui: &mut Ui, st: &mut State, s: &mut crate::settings::Settings, error: 
     let to = if on.iter().any(|x| s.chat_to == To::only(*x)) { s.chat_to } else { To::All };
     ui.horizontal(|ui| {
         if several {
-            let label = |t: To| match t {
-                To::All => "All",
-                To::YouTube => "YouTube",
-                To::Twitch => "Twitch",
-                To::X => "X",
-            };
+            let label = |t: To| Service::ALL.into_iter().find(|s| t == To::only(*s)).map_or("All", Service::name);
             egui::ComboBox::from_id_salt("chat-to").width(84.0).icon(super::widgets::popup_chevrons).selected_text(label(to)).show_ui(ui, |ui| {
                 for t in std::iter::once(To::All).chain(on.iter().map(|x| To::only(*x))) {
                     ui.selectable_value(&mut s.chat_to, t, label(t));

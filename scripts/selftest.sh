@@ -266,7 +266,7 @@ fi
 # and dropped connections.
 if command -v mediamtx >/dev/null; then
   if scripts/chatcheck.py "$REC" "$OUT/chat" >"$OUT/chat.check" 2>&1; then
-    echo "PASS  app-chat  (YouTube and Twitch in one window, $(grep -c '^ok' "$OUT/chat.check") checks)"; pass=$((pass+1))
+    echo "PASS  app-chat  (YouTube, Twitch, Kick and X in one window, $(grep -c '^ok' "$OUT/chat.check") checks)"; pass=$((pass+1))
   else
     echo "FAIL  app-chat  (see $OUT/chat.check, $OUT/chat/app.log)"; fail=$((fail+1))
   fi

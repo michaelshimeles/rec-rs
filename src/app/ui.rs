@@ -117,7 +117,7 @@ pub fn main_window(ui: &mut Ui, st: &mut State) {
                     if ui.button("Settings…").on_hover_text("Output, codec, resolution, audio (⌘,)").clicked() {
                         st.cmds.push(Cmd::ShowSettings);
                     }
-                    if ui.button("Chat").on_hover_text("YouTube, Twitch and X chat in one window. Viewers don't see it (⌘J)").clicked() {
+                    if ui.button("Chat").on_hover_text("YouTube, Twitch, Kick and X chat in one window. Viewers don't see it (⌘J)").clicked() {
                         st.cmds.push(Cmd::ShowChat);
                     }
                     if !st.hotkey_ok {
@@ -1464,12 +1464,24 @@ fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
             "In X's developer console, make an app of the type Native App that can read and write, with http://127.0.0.1:43117/callback as its callback URL. Paste its client ID, and its bearer token if you want X chat. X charges you for what the app uses.",
             "https://console.x.com",
         ),
+        Service::Kick => (
+            "In your Kick settings under Developer, make an app with http://localhost:43118/callback as its redirect URL. Turn on its webhooks and paste the webhook URL that you copy here, which brings you the chat. Then paste its client ID and secret here.",
+            "https://kick.com/settings/developer",
+        ),
         Service::Twitch => (
             "In the Twitch developer console, register an app of the type Public, with http://localhost as its redirect URL. Then paste its client ID here.",
             "https://dev.twitch.tv/console/apps/create",
         ),
     };
     w::hint(ui, steps);
+    if service == Service::Kick && crate::accounts::kick::has_relay() && ui.button("Copy Webhook URL").on_hover_text("The address Kick sends your chat to. It is yours alone").clicked() {
+        match crate::accounts::kick::webhook_url() {
+            Ok(url) => ui.ctx().copy_text(url),
+            Err(e) => st.error = Some(format!("{e:#}")),
+        }
+    }
+    // Its app has a secret that Rec needs.
+    let secret = matches!(service, Service::YouTube | Service::Kick);
     let c = &mut st.client_inputs[service as usize];
     ui.horizontal(|ui| {
         let n = if service == Service::Twitch { 1.0 } else { 2.0 };
@@ -1478,13 +1490,13 @@ fn account_settings(ui: &mut Ui, st: &mut State, service: Service) {
             ui.add_sized(vec2(width, 24.0), egui::TextEdit::singleline(text).hint_text(hint).password(secret).margin(vec2(8.0, 4.0)));
         };
         field(ui, &mut c.id, "Client ID", false);
-        if service == Service::YouTube {
+        if secret {
             field(ui, &mut c.secret, "Client secret", true);
         }
         if service == Service::X {
             field(ui, &mut c.bearer, "Bearer token", true);
         }
-        let full = !c.id.trim().is_empty() && (service != Service::YouTube || !c.secret.trim().is_empty());
+        let full = !c.id.trim().is_empty() && (!secret || !c.secret.trim().is_empty());
         let save = ui.add_enabled(full, egui::Button::new("Save")).clicked();
         if ui.button("Open Console").on_hover_text(page).clicked() {
             super::macos::open_url(page);

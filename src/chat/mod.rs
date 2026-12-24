@@ -1,21 +1,30 @@
 //! The chats of the signed-in platforms in one list. Each platform has a
 //! thread that keeps its connection up and hands over what arrives.
 
+mod kick;
 mod twitch;
 mod x;
 mod youtube;
 
 use std::collections::VecDeque;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use tungstenite::WebSocket;
+use tungstenite::stream::MaybeTlsStream;
 
-use crate::accounts::{Accounts, COUNT, Service, twitch as twitch_api, x as x_api, youtube as youtube_api};
+use crate::accounts::{Accounts, COUNT, Service, kick as kick_api, twitch as twitch_api, x as x_api, youtube as youtube_api};
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// Messages kept; older ones go.
 const KEEP: usize = 1000;
+
+/// How long Kick may take to show a message that Rec sent.
+const ECHO: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
@@ -23,7 +32,7 @@ pub enum Badge {
     Moderator,
     /// A Twitch VIP.
     Vip,
-    /// A YouTube member or a Twitch subscriber.
+    /// A YouTube member or a Twitch, Kick or X subscriber.
     Member,
 }
 
@@ -126,6 +135,20 @@ impl Sink {
         self.edit(|l| l.messages.iter_mut().filter(|m| m.kind != Kind::Event && hit(m)).for_each(|m| m.removed = true));
     }
 
+    /// Whether message `id` shows up within `d`.
+    fn arrives(&self, s: Service, id: &str, d: Duration) -> bool {
+        let end = Instant::now() + d;
+        loop {
+            if self.log.lock().unwrap().messages.iter().rev().any(|m| m.service == s && m.id == id) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     fn status(&self, s: Service, new: Status) {
         if self.log.lock().unwrap().status[s as usize] != new {
             self.edit(|l| l.status[s as usize] = new);
@@ -172,6 +195,7 @@ pub enum To {
     All,
     YouTube,
     Twitch,
+    Kick,
     X,
 }
 
@@ -189,6 +213,7 @@ impl To {
         match s {
             Service::YouTube => To::YouTube,
             Service::Twitch => To::Twitch,
+            Service::Kick => To::Kick,
             Service::X => To::X,
         }
     }
@@ -230,6 +255,7 @@ impl Chat {
             std::thread::spawn(move || match s {
                 Service::Twitch => twitch::run(&a, &sink, &stop, &nudge),
                 Service::YouTube => youtube::run(&a, &sink, &stop, &nudge, chat),
+                Service::Kick => kick::run(&a, &sink, &stop, &nudge),
                 Service::X => x::run(&a, &sink, &stop, &nudge),
             });
             *slot = Some(feed);
@@ -243,12 +269,18 @@ impl Chat {
         let (a, sink) = (a.clone(), self.sink.clone());
         sink.edit(|l| l.error = None);
         std::thread::spawn(move || {
-            let send = |s: Service| -> Result<()> {
+            // Kick's ID for what it took.
+            let mut kicks = None;
+            let mut send = |s: Service| -> Result<()> {
                 match s {
                     Service::Twitch => twitch_api::say(&a, &text),
                     Service::YouTube => {
                         let chat = live.youtube.clone().map_or_else(|| youtube_api::live_chat(&a), |c| Ok(Some(c)))?;
                         youtube_api::say(&a, &chat.context("no live stream to write to")?, &text)
+                    }
+                    Service::Kick => {
+                        kicks = Some(kick_api::say(&a, &text)?);
+                        Ok(())
                     }
                     Service::X => x_api::say(&a, live.x.as_deref().context("no live stream to write to")?, &text),
                 }
@@ -263,6 +295,14 @@ impl Chat {
             }
             if !failed.is_empty() {
                 sink.edit(|l| l.error = Some(format!("Not sent. {}", failed.join(" "))));
+            }
+            // Kick says nothing when its app has no webhook URL, or a wrong
+            // one. A message that never comes back shows it.
+            let on = sink.log.lock().unwrap().status[Service::Kick as usize] == Status::On;
+            if let Some(id) = kicks.filter(|id| on && !id.is_empty())
+                && !sink.arrives(Service::Kick, &id, ECHO)
+            {
+                sink.edit(|l| l.error = Some("Kick took your message, but its chat isn't reaching Rec. Check the webhook URL of your Kick app.".into()));
             }
         });
     }
@@ -327,6 +367,16 @@ impl Backoff {
         self.0 = (self.0 * 2).clamp(1, 30);
         Duration::from_secs(self.0)
     }
+}
+
+/// Let a read of `ws` take no longer than `d`.
+fn wait_at_most(ws: &Socket, d: Duration) -> Result<()> {
+    let tcp = match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::NativeTls(s) => s.get_ref(),
+        _ => bail!("unknown connection"),
+    };
+    Ok(tcp.set_read_timeout(Some(d))?)
 }
 
 /// `#RRGGBB`.
