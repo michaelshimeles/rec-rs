@@ -3,6 +3,11 @@
 	"name": "rec-relay",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-11-01",
+	// The address releases of Rec are built with (scripts/release-macos.sh). People paste it into
+	// their Kick app, so changing it breaks their chat until they paste the new one.
+	"routes": [{ "pattern": "rec-relay.rasmic.xyz", "custom_domain": true }],
+	"workers_dev": false,
+	"preview_urls": false,
 	"durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
 	// What people write in chat has no place in logs.

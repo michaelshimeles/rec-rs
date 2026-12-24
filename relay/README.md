@@ -28,9 +28,13 @@ fail until the next day instead of costing money.
 
 ```sh
 npx wrangler login
-npm run deploy    # prints the address, https://rec-relay.NAME.workers.dev
+npm run deploy
 ```
 
-Then build Rec with that address: `REC_RELAY_URL=https://rec-relay.NAME.workers.dev`. A build without
-it says in the chat window that it can't show Kick chat. If the address changes, everyone has to
-paste a new webhook URL into their Kick app.
+Releases of Rec use https://rec-relay.rasmic.xyz, which `wrangler.jsonc` sets and
+`scripts/release-macos.sh` builds in. To run your own, put a name on your own Cloudflare domain in
+`wrangler.jsonc`, or remove `routes` and `workers_dev` to get a `workers.dev` address.
+
+Any other build needs the address too: `REC_RELAY_URL=https://rec-relay.rasmic.xyz scripts/build.sh`.
+Without it, the chat window says that this build can't show Kick chat. If the address changes,
+everyone has to paste a new webhook URL into their Kick app.

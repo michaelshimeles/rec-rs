@@ -25,6 +25,7 @@
 #   NOTARY_PROFILE   notarytool keychain profile (default: rec-notary)
 #   NOTARY_KEYCHAIN  keychain holding that profile (default: the login keychain)
 #   SPARKLE_ACCOUNT  login keychain account of the update signing key (default: rec)
+#   REC_RELAY_URL    the relay Kick chat comes through (default: the one in relay/wrangler.jsonc)
 #   NOTARIZE=0       sign and package without notarizing or writing the update feed
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -94,6 +95,7 @@ notarize() {
   xcrun stapler staple "$2"
 }
 
+export REC_RELAY_URL="${REC_RELAY_URL:-https://rec-relay.rasmic.xyz}"
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --release --locked --target "$target"
 done

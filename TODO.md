@@ -67,5 +67,5 @@ Work from top to bottom. Each part ships as its own PR.
 
 - [x] Kick chat, with sign-in, stream key, title and viewer count. Kick only sends chat to a public
       web address, so it comes through a small server (`relay/`).
-- [ ] Put the relay on Cloudflare, and build releases with its address (`REC_RELAY_URL`).
+- [x] Put the relay on Cloudflare, and build releases with its address (`REC_RELAY_URL`).
 - [ ] Try Kick with a real account and app.
