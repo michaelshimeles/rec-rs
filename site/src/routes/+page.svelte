@@ -120,7 +120,7 @@
 		},
 		{
 			title: 'One chat window',
-			body: "See YouTube, Twitch and X chat together. Viewers don't see it. You have to sign in, which takes some setup."
+			body: "See YouTube, Twitch, Kick and X chat together. Viewers don't see it. You have to sign in, which takes some setup."
 		}
 	];
 
